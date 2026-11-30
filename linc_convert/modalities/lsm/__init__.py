@@ -15,7 +15,7 @@ try:
         "create_corrections",
         "register_chunks",
         "register_channels",
-        "stitch_chunks"
+        "stitch_chunks",
     ]
 
     from . import (

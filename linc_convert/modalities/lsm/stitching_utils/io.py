@@ -18,28 +18,25 @@ from linc_convert.modalities.lsm.stitching_utils.scan_metadata import Crop
 
 PathLike = Union[str, Path]
 
-
 STORED_AXES_ENV = "LINC_LSM_STORED_AXES"
 FLIP_Y_ENV = "LINC_LSM_FLIP_Y"
 
 
 def flip_y_enabled() -> bool:
-    """True if ``LINC_LSM_FLIP_Y`` is 1/true/yes: every chunk is mirrored along the code y
-    axis (the stitched lateral axis) as soon as it is opened, so all steps see the same
-    orientation. Default: off (M2)."""
-    return os.environ.get(FLIP_Y_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+    """Return True if ``LINC_LSM_FLIP_Y`` is set (1/true/yes/on).
+
+    Every chunk is then mirrored along y when it is opened. Default: off (M2).
+    """
+    flag = os.environ.get(FLIP_Y_ENV, "").strip().lower()
+    return flag in ("1", "true", "yes", "on")
 
 
 def stored_axes_permutation() -> Tuple[int, int, int]:
-    """Permutation that turns the stored raw chunk axes into the code's (z, y, x).
+    """Get the permutation from the stored chunk axes to the code's (z, y, x).
 
-    The code works on chunks whose axes are z = depth, y = lateral axis (the one that
-    holds the two channels of a camera and is stitched) and x = scanning direction
-    (the M2 layout). A dataset that stores its chunks in another order says so with the
-    environment variable ``LINC_LSM_STORED_AXES``: three letters, one per *stored* axis
-    (first to last), naming the code axis it is. The default ``zyx`` is the M2 layout;
-    ``xzy`` means the stored axes are (x, z, y), as in sub-MF283 slice 122 (stored z is
-    the M2 x, stored y the M2 z, stored x the M2 y).
+    The code uses z = depth, y = lateral (stitched) axis and x = scan direction.
+    ``LINC_LSM_STORED_AXES`` names the code axis of each stored axis: ``zyx``
+    (default, M2) or e.g. ``xzy`` for the stored (x, z, y) order of sub-MF283.
 
     Returns
     -------
@@ -48,7 +45,9 @@ def stored_axes_permutation() -> Tuple[int, int, int]:
     """
     order = os.environ.get(STORED_AXES_ENV, "zyx").strip().lower()
     if sorted(order) != ["x", "y", "z"]:
-        raise ValueError(f"{STORED_AXES_ENV} must be a permutation of 'zyx', got {order!r}")
+        raise ValueError(
+            f"{STORED_AXES_ENV} must be a permutation of 'zyx', got {order!r}"
+        )
     return tuple(order.index(a) for a in "zyx")  # type: ignore[return-value]
 
 
@@ -75,32 +74,23 @@ def discover_tile_paths(input_path: str, camera_id: int) -> List[str]:
         If no chunk folder is found for the camera.
     """
     tokens = [f"acq-camera-{camera_id:02d}", f"acq-camera{camera_id:02d}"]
-    paths = sorted({p for t in tokens
-                    for p in glob(os.path.join(input_path, f"*{t}*.ome.zarr"))})
+    paths = sorted(
+        {p for t in tokens for p in glob(os.path.join(input_path, f"*{t}*.ome.zarr"))}
+    )
     if not paths:
-        raise ValueError(f"No tile folders found for camera {camera_id} "
-                         f"(tried tokens {tokens!r}) in {input_path}")
+        raise ValueError(
+            f"No tile folders found for camera {camera_id} "
+            f"(tried tokens {tokens!r}) in {input_path}"
+        )
     return paths
 
 
-def coarse_chunks(stored: Sequence[int], shape: Sequence[int],
-                  target: Sequence[int]) -> Tuple[int, ...]:
-    """Dask block shape: the largest multiple of the stored chunks up to ``target``.
-
-    Whole multiples of the stored chunks keep every read aligned; blocks never
-    exceed the array. Fewer, larger blocks mean far fewer dask tasks, which keeps
-    the task graph (and the scheduler) manageable at full resolution.
-    """
-    out = []
-    for c, n, t in zip(stored, shape, target):
-        c = max(int(c), 1)
-        out.append(int(min(n, max(c, (int(t) // c) * c))))
-    return tuple(out)
-
-
-def open_tile_array(path: PathLike, layer: int = 0,
-                    chunks: Optional[Tuple[int, ...]] = None,
-                    block: Optional[Sequence[int]] = None) -> da.Array:
+def open_tile_array(
+    path: PathLike,
+    layer: int = 0,
+    chunks: Optional[Tuple[int, ...]] = None,
+    block: Optional[Sequence[int]] = None,
+) -> da.Array:
     """Open one pyramid level of a chunk as a lazy dask array.
 
     Parameters
@@ -112,15 +102,15 @@ def open_tile_array(path: PathLike, layer: int = 0,
     chunks : tuple of int, optional
         Dask chunks; default is the stored zarr chunks.
     block : sequence of int, optional
-        Target dask block shape (z, y, x); used instead of the stored chunks,
-        rounded down to a multiple of them (see ``coarse_chunks``). Ignored if
-        ``chunks`` is given.
+        Target dask block shape (z, y, x), rounded down to a multiple of the stored
+        chunks (fewer, larger blocks mean fewer tasks). Ignored if ``chunks`` is
+        given.
 
     Returns
     -------
     dask.array.Array
-        Lazy volume, shape (Z, Y, X) (axes reordered if ``LINC_LSM_STORED_AXES`` is set, y mirrored if ``LINC_LSM_FLIP_Y`` is set,
-        see ``stored_axes_permutation``; ``chunks`` and ``block`` are then in (Z, Y, X)).
+        Lazy volume, shape (Z, Y, X); axes are reordered and y mirrored as set by
+        ``LINC_LSM_STORED_AXES`` and ``LINC_LSM_FLIP_Y``.
 
     Raises
     ------
@@ -130,13 +120,17 @@ def open_tile_array(path: PathLike, layer: int = 0,
     path = Path(path)
     if not path.exists():
         raise FileNotFoundError(
-            f"raw chunk not found: {path} (this code only reads existing files)")
+            f"raw chunk not found: {path} (this code only reads existing files)"
+        )
     arr = cast(zarr.Array, zarr.open_group(str(path), mode="r")[str(layer)])
     perm = stored_axes_permutation()
-    shape = tuple(arr.shape[p] for p in perm)            # (Z, Y, X) of the code
+    shape = tuple(arr.shape[p] for p in perm)  # (Z, Y, X) of the code
     stored_chunks = tuple(arr.chunks[p] for p in perm)
     if chunks is None and block is not None:
-        chunks = coarse_chunks(stored_chunks, shape, block)
+        chunks = tuple(
+            int(min(n, max(c, (int(t) // c) * c)))
+            for c, n, t in zip(stored_chunks, shape, block)
+        )
     chunks = tuple(chunks) if chunks else stored_chunks
     if perm == (0, 1, 2):
         out = da.asarray(arr, chunks=chunks)
@@ -167,19 +161,19 @@ def level_range(rng: Sequence[int], size: int, layer: int) -> Tuple[int, int]:
         ``[lo, hi)`` at this level, clamped to the array (a warning is printed
         if it had to be clamped).
     """
-    lo, hi = int(rng[0]) // (2 ** layer), int(rng[1]) // (2 ** layer)
+    lo, hi = int(rng[0]) // (2**layer), int(rng[1]) // (2**layer)
     if hi > size or lo < 0:
-        print(f"  WARNING: crop range {list(rng)} (level {layer}: {lo}:{hi}) exceeds "
-              f"the array size {size}; clamped")
+        print(
+            f"  WARNING: crop range {list(rng)} (level {layer}: {lo}:{hi}) exceeds "
+            f"the array size {size}; clamped"
+        )
     return max(lo, 0), min(hi, size)
 
 
-def crop_and_flip(tile: da.Array, crop: Crop, vertical_flip: bool,
-                  layer: int = 0) -> da.Array:
+def crop_and_flip(
+    tile: da.Array, crop: Crop, vertical_flip: bool, layer: int = 0
+) -> da.Array:
     """Crop a chunk to a channel's crop and flip z if needed.
-
-    The y crop is applied first, then the z crop (only if both z entries are
-    given), then the flip.
 
     Parameters
     ----------
@@ -224,35 +218,30 @@ def write_yaml(path: Union[str, Path], data: dict) -> None:
 
 def write_tiff(path: Union[str, Path], array: np.ndarray) -> None:
     """Write a float32 TIFF atomically."""
-    atomic_write(path, lambda tmp: tifffile.imwrite(
-        tmp, array.astype(np.float32)))
+    atomic_write(path, lambda tmp: tifffile.imwrite(tmp, array.astype(np.float32)))
 
 
-def start_dask(memory_gb: int, max_threads_per_worker: int = 8,
-               task_gb: Optional[float] = None, reserve_gb: float = 0.0) -> Client:
-    """Start a local dask cluster that is limited to a total amount of memory.
+def start_dask(
+    memory_gb: int,
+    max_threads_per_worker: int = 8,
+    task_gb: Optional[float] = None,
+    reserve_gb: float = 0.0,
+) -> Client:
+    """Start a local dask cluster limited to a total amount of memory.
 
-    The CPU count comes from ``SLURM_CPUS_PER_TASK``, else the CPUs the process
-    may use. Workers and threads are chosen from it automatically.
-
-    Memory is kept under ``memory_gb`` in three ways. The workers share
-    ``memory_gb - reserve_gb`` (the rest is for this process, which holds the
-    results it gathers). Every worker pauses new tasks at 75% of its limit and
-    spills finished results to disk before that. And with ``task_gb`` the number of
-    threads is capped so that tasks running at once cannot need more than 70% of
-    the workers' memory together (dask cannot split a running task, so this is the
-    only way to bound it).
+    CPUs come from ``SLURM_CPUS_PER_TASK`` or the process affinity. The workers share
+    ``memory_gb - reserve_gb``, spill to disk early and pause at 75% of their limit.
+    With ``task_gb`` the threads are capped so that running tasks need at most 70% of
+    the workers' memory. Spill files go to ``DASK_TEMPORARY_DIRECTORY`` if set.
 
     Parameters
     ----------
     memory_gb : int
         Total memory, in GB, that this process and dask together may use.
     max_threads_per_worker : int, default=8
-        Upper bound on threads in one worker; more CPUs are split over more
-        workers.
+        Upper bound on threads per worker; more CPUs mean more workers.
     task_gb : float, optional
-        Estimated peak memory of the largest task, in GB. Fewer threads are used
-        if all CPUs running such tasks would not fit.
+        Peak memory of the largest task, in GB.
     reserve_gb : float, default=0
         Memory kept for the calling process (not given to the workers).
 
@@ -268,12 +257,13 @@ def start_dask(memory_gb: int, max_threads_per_worker: int = 8,
         than 1 GB for the workers.
     """
     if int(memory_gb) != memory_gb or memory_gb < 1:
-        raise ValueError(
-            f"memory_gb must be a positive integer, got {memory_gb!r}")
+        raise ValueError(f"memory_gb must be a positive integer, got {memory_gb!r}")
     usable = float(memory_gb) - float(reserve_gb)
     if usable < 1:
-        raise ValueError(f"memory_gb {memory_gb} minus reserve_gb {reserve_gb:.1f} "
-                         "leaves less than 1 GB for the dask workers")
+        raise ValueError(
+            f"memory_gb {memory_gb} minus reserve_gb {reserve_gb:.1f} "
+            "leaves less than 1 GB for the dask workers"
+        )
     if "SLURM_CPUS_PER_TASK" in os.environ:
         n_cpus = int(os.environ["SLURM_CPUS_PER_TASK"])
     elif hasattr(os, "sched_getaffinity"):
@@ -283,29 +273,36 @@ def start_dask(memory_gb: int, max_threads_per_worker: int = 8,
     n_threads = n_cpus
     if task_gb:
         n_threads = max(1, min(n_cpus, int(0.7 * usable // float(task_gb))))
-    n_workers = max(
-        1, min(math.ceil(n_threads / max_threads_per_worker), int(usable)))
+    n_workers = max(1, min(math.ceil(n_threads / max_threads_per_worker), int(usable)))
     threads = max(1, n_threads // n_workers)
-    # spill early and pause new tasks before a worker gets near its limit;
-    # terminate stays as a last resort
-    # the scheduler runs inside this process: while it builds or ships a large graph
-    # it can stall for minutes, and the default 30 s tcp timeout would then drop the
-    # client and cancel every running write
-    dask.config.set({"distributed.comm.timeouts.tcp": "900s",
-                     "distributed.comm.timeouts.connect": "900s",
-                     "distributed.worker.memory.target": 0.55,
-                     "distributed.worker.memory.spill": 0.65,
-                     "distributed.worker.memory.pause": 0.75,
-                     "distributed.worker.memory.terminate": 0.95})
-    cluster = LocalCluster(n_workers=n_workers, threads_per_worker=threads,
-                           memory_limit=f"{usable / n_workers:.3f}GiB",
-                           dashboard_address=None)
+    # long tcp timeouts: the scheduler runs in this process and can stall for minutes
+    # on a large graph; spill early and pause before a worker nears its limit
+    dask.config.set(
+        {
+            "distributed.comm.timeouts.tcp": "900s",
+            "distributed.comm.timeouts.connect": "900s",
+            "distributed.worker.memory.target": 0.55,
+            "distributed.worker.memory.spill": 0.65,
+            "distributed.worker.memory.pause": 0.75,
+            "distributed.worker.memory.terminate": 0.95,
+        }
+    )
+    cluster = LocalCluster(
+        n_workers=n_workers,
+        threads_per_worker=threads,
+        memory_limit=f"{usable / n_workers:.3f}GiB",
+        dashboard_address=None,
+    )
     note = ""
     if n_threads < n_cpus:
-        note = (f"; {n_cpus - n_threads} of {n_cpus} CPUs left idle because a task "
-                f"may need up to {task_gb:.1f} GiB")
-    print(f"dask: {n_workers} worker(s) x {threads} thread(s), "
-          f"{usable / n_workers:.1f} GiB each ({usable:.0f} GiB of the {memory_gb} "
-          f"GiB total; {reserve_gb:.1f} GiB kept for the main process){note}",
-          flush=True)
+        note = (
+            f"; {n_cpus - n_threads} of {n_cpus} CPUs left idle because a task "
+            f"may need up to {task_gb:.1f} GiB"
+        )
+    print(
+        f"dask: {n_workers} worker(s) x {threads} thread(s), "
+        f"{usable / n_workers:.1f} GiB each ({usable:.0f} GiB of the {memory_gb} "
+        f"GiB total; {reserve_gb:.1f} GiB kept for the main process){note}",
+        flush=True,
+    )
     return Client(cluster)
