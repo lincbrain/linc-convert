@@ -23,9 +23,11 @@ tiles. Output per channel ``ch``, in ``{output_dir}/{ch}/`` (float32, shape (Z, 
 * ``{ch}_alt_zy_scaler.tiff`` -- zy-correction map, applied as
   ``(vol - noise).clip(0) * scaler``
 
-With ``fit_offset`` one background offset shared by all rows is fitted together with
-the multipliers (see ``stitching_utils.percentile_fit``); the noise TIFF then holds
-``noise - offset``, so ``stitch_chunks`` and ``register_chunks`` need no change.
+With ``percentile_method`` the multipliers are instead fitted to percentiles of
+the tissue pixels of all reference tiles together (see
+``stitching_utils.percentile_fit``), at the background offset ``fixed_offset``; the
+noise TIFF then holds ``noise - fixed_offset`` and ``stitch_chunks`` and
+``register_chunks`` need no change.
 
 ``reference_tiles`` are 1-based positions in the camera's sorted
 ``*acq-camera-NN*.ome.zarr`` list. With ``auto_reference_tiles`` they are picked from
@@ -154,7 +156,7 @@ def _auto_reference_tiles(
     return chosen
 
 
-def _offset_corrections(
+def _percentile_corrections(
     tile_paths: Sequence[str],
     reference_tiles: Sequence[int],
     crops: Dict[str, Crop],
@@ -165,9 +167,9 @@ def _offset_corrections(
     zy_threshold_multiplier: float,
     settings: "percentile_fit.PercentileSettings",
     report_path: str,
-    fixed_offset: Optional[float] = None,
+    offset: float = 0.0,
 ) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
-    """Fit the shared offset and the multipliers (see ``create_corrections``).
+    """Fit the multipliers to percentiles (see ``create_corrections``).
 
     Parameters
     ----------
@@ -191,8 +193,8 @@ def _offset_corrections(
         Percentile fit settings.
     report_path : str
         YAML file that records the fit.
-    fixed_offset : float, optional
-        Offset to use instead of estimating one.
+    offset : float, default=0.0
+        Background offset (see ``create_corrections``).
 
     Returns
     -------
@@ -203,7 +205,9 @@ def _offset_corrections(
     stats: Dict[str, List[percentile_fit.TileStats]] = {ch: [] for ch in channels}
     for ref_index in reference_tiles:
         path = tile_paths[ref_index - 1]
-        print(f"[offset fit] tile {ref_index}: {os.path.basename(path)}", flush=True)
+        print(
+            f"[percentile fit] tile {ref_index}: {os.path.basename(path)}", flush=True
+        )
         tile = open_tile_array(path, layer, chunks=(128, 128, 128))
         for ch in channels:
             vol = crop_and_flip(tile, crops[ch], vertical_flip, layer)
@@ -236,17 +240,9 @@ def _offset_corrections(
     maps: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
     report: Dict[str, Any] = {}
     for ch in channels:
-        fit = percentile_fit.fit_offset(stats[ch], settings, fixed_offset=fixed_offset)
+        fit = percentile_fit.fit_multipliers(stats[ch], settings, offset)
         noise = np.median(np.stack([t.noise_map for t in stats[ch]]), axis=0)
-        maps[ch] = (
-            noise - fit.offset,
-            percentile_fit.multiplier_to_scaler(fit.multiplier),
-        )
-        reason = ""
-        if fixed_offset is not None:
-            reason = " (fixed, not estimated)"
-        elif fit.offset == 0.0:
-            reason = " (estimate not significant or outside the search range: 0)"
+        maps[ch] = (noise - offset, percentile_fit.multiplier_to_scaler(fit.multiplier))
         if fit.excluded_levels:
             residuals = ", ".join(
                 f"{lev:g}:{r:.3f}" for lev, r in zip(fit.levels, fit.level_residuals)
@@ -256,26 +252,12 @@ def _offset_corrections(
                 f"(residuals {residuals})",
                 flush=True,
             )
-        print(
-            f"channel {ch}: offset estimate {fit.estimate:+.2f} +- "
-            f"{fit.standard_error:.2f} (standard error, search range +-"
-            f"{fit.search_limit:.1f}); applied offset {fit.offset:+.2f}{reason}"
-        )
         report[ch] = {
-            "offset_applied": float(fit.offset),
-            "offset_estimate": float(fit.estimate),
-            "standard_error": float(fit.standard_error),
-            "search_limit": float(fit.search_limit),
-            "tile_estimates_leave_one_out": {
-                int(t): float(o) for t, o in zip(reference_tiles, fit.tile_estimates)
-            },
             "percentile_levels": [float(v) for v in fit.levels],
             "excluded_levels": [float(v) for v in fit.excluded_levels],
             "level_residuals": [
                 None if not np.isfinite(v) else float(v) for v in fit.level_residuals
             ],
-            "row_effect_F_at_zero": float(fit.objective_zero),
-            "row_effect_F_at_estimate": float(fit.objective_estimate),
             "rows_used_per_tile": {
                 int(t): round(u / max(fit.rows_total, 1), 3)
                 for t, u in zip(reference_tiles, fit.rows_used)
@@ -291,13 +273,11 @@ def _offset_corrections(
             "reference_tiles": [int(t) for t in reference_tiles],
             "layer": layer,
             "zy_threshold_multiplier": zy_threshold_multiplier,
-            "fixed_offset": None if fixed_offset is None else float(fixed_offset),
+            "fixed_offset": float(offset),
             "settings": {
                 "percentiles": [float(v) for v in settings.levels()],
                 "column_mask_fraction": settings.column_mask_fraction,
                 "max_columns": settings.max_columns,
-                "max_offset_fraction": settings.max_offset_fraction,
-                "min_significance": settings.min_significance,
             },
             "channels": report,
         },
@@ -329,15 +309,9 @@ def create_corrections(
     only_channel: Optional[str] = None,
     force: bool = False,
     layer: int = 0,
-    fit_offset: bool = False,
-    offset_low_percentile: float = 30.0,
-    offset_high_percentile: float = 70.0,
-    offset_percentiles: Optional[List[float]] = None,
-    fixed_offset: Optional[float] = None,
-    offset_max_columns: int = 512,
-    offset_min_significance: float = 2.0,
-    offset_max: Optional[float] = None,
-    offset_min: Optional[float] = None,
+    percentile_method: bool = False,
+    percentiles: Optional[List[float]] = None,
+    fixed_offset: float = 0.0,
     crop_kind: str = "stitchingCrop",
     column_mask: bool = True,
     column_mask_fraction: float = 0.2,
@@ -390,46 +364,30 @@ def create_corrections(
         Pyramid level to calibrate on (0 = full resolution). The maps are
         ``2**layer`` times smaller in z and y; use the same ``layer`` (and a
         separate ``output_dir``) with ``stitch_chunks``.
-    fit_offset : bool, default=False
-        Also fit one background offset shared by all rows of a channel (needs at
-        least 3 reference tiles, 8 recommended). The noise TIFF then holds
-        ``noise - offset``: a positive offset subtracts less, a negative one more.
-        Row percentiles of the tissue pixels of every tile are fitted together;
-        the offset is the value at which the corrected percentile ratio no longer
-        depends on the row. Its standard error comes from leaving out one tile at
-        a time; it is only applied if it lies inside the search range (+-0.5 x
-        the typical low percentile above the background) and is at least
-        ``offset_min_significance`` standard errors from 0, otherwise 0 is used.
-        The fit is written to ``{output_dir}/offset_fit_camera{camera_id}.yaml``.
-        Tiles of a channel are held in memory as 2 x Z x Y floats each.
-    offset_low_percentile, offset_high_percentile : float, default=30, 70
-        The two percentiles (0-100, low < high) of the tissue pixels of a row.
-    offset_percentiles : list of float, optional
-        Two or more increasing percentiles (0-100) used instead of the low / high
-        pair, for example ``25 37.5 50 62.5 75``.
-    fixed_offset : float, optional
-        Use this offset (0 for none) instead of estimating one; only the
-        multipliers are fitted. Needs ``fit_offset``.
-    offset_max_columns : int, default=512
-        At most this many x columns (evenly strided) are read per row.
+    percentile_method : bool, default=False
+        Fit the multipliers to row percentiles of the tissue pixels of all reference
+        tiles together instead of taking the median of per-tile maps. Each row
+        counts in proportion to its tissue fraction, and percentile levels that
+        disagree with the others are left out. The fit is written to
+        ``{output_dir}/percentile_fit_camera{camera_id}.yaml``. Tiles of a channel
+        are held in memory as 2 x Z x Y floats each.
+    percentiles : list of float, optional
+        Two or more increasing percentiles (0-100) of a row's tissue pixels used by
+        ``percentile_method``, for example ``25 37.5 50 62.5 75``. Default: 30 70.
+    fixed_offset : float, default=0.0
+        Background offset used by ``percentile_method``, not estimated. The noise
+        TIFF holds ``noise - fixed_offset``: a positive value subtracts less
+        background (brighter), a negative one more. The multipliers are fitted at
+        this offset.
     crop_kind : {"stitchingCrop", "splitCrop"}, default="stitchingCrop"
         Region the maps cover: the channel's stitching crop, or its whole split
         region (all z), which ``stitch_chunks`` needs when it registers channels
         to a reference channel (``channel_registration``).
-    offset_max : float, optional
-        Upper bound of the offset search (0: only negative offsets are found; if
-        the data prefer a positive one, 0 is used). Default: no bound.
-    offset_min : float, optional
-        Lower bound of the offset search (0: only positive offsets are found).
-        Default: no bound.
-    offset_min_significance : float, default=2.0
-        Standard errors the offset must differ from 0 to be applied (0 applies
-        any estimate that has one).
     column_mask : bool, default=True
         Measure every row of a tile on the same x columns: a column is masked
         for all rows if more than ``column_mask_fraction`` of the rows are below
-        the tissue threshold there. Applies to the offset fit and to the plain
-        row-median calibration.
+        the tissue threshold there. Applies to the percentile method and to the
+        plain row-median calibration.
     column_mask_fraction : float, default=0.2
         Share of rows (0-1) that may be masked in a column that is kept.
 
@@ -443,19 +401,16 @@ def create_corrections(
     ValueError
         If ``camera_id`` is not 1 or 2, ``reference_tiles`` is empty or out of
         range, ``reference_tiles`` and ``auto_reference_tiles`` are both given,
-        ``fixed_offset`` is given without ``fit_offset``, no tile has enough
-        tissue for the automatic pick, or ``only_channel`` is not a channel of
-        the camera.
+        ``fixed_offset`` is non-zero without ``percentile_method``, no tile has
+        enough tissue for the automatic pick, or ``only_channel`` is not a channel
+        of the camera.
     """
     if camera_id not in (1, 2):
         raise ValueError(f"camera_id must be 1 or 2, got {camera_id}")
     if auto_reference_tiles and reference_tiles:
         raise ValueError("auto_reference_tiles cannot be combined with reference_tiles")
-    if fixed_offset is not None and not fit_offset:
-        raise ValueError(
-            "fixed_offset needs fit_offset (the multipliers are then "
-            "fitted with the percentile method at that offset)"
-        )
+    if fixed_offset != 0.0 and not percentile_method:
+        raise ValueError("fixed_offset needs percentile_method")
     if not reference_tiles and not auto_reference_tiles:
         raise ValueError(
             "reference_tiles must contain at least one tile index "
@@ -519,30 +474,13 @@ def create_corrections(
     assert reference_tiles is not None
 
     bg_len, x_stride = _level_settings(background_length, layer)
-    if fit_offset:
-        if len(reference_tiles) < (1 if fixed_offset is not None else 2):
-            raise ValueError(
-                "fit_offset needs at least 2 reference tiles "
-                f"(3 or more for a standard error), got "
-                f"{len(reference_tiles)}"
-            )
-        if len(reference_tiles) < 3 and fixed_offset is None:
-            print(
-                "WARNING: with fewer than 3 reference tiles the offset has no "
-                "standard error and is not applied"
-            )
+    if percentile_method:
         settings = percentile_fit.PercentileSettings(
-            low=offset_low_percentile,
-            high=offset_high_percentile,
-            percentiles=tuple(offset_percentiles) if offset_percentiles else None,
-            max_columns=offset_max_columns,
-            min_significance=offset_min_significance,
-            max_offset=offset_max,
-            min_offset=offset_min,
             column_mask_fraction=column_mask_fraction if column_mask else None,
+            **({"percentiles": tuple(percentiles)} if percentiles else {}),
         )
         settings.levels()  # validates the percentiles
-        maps = _offset_corrections(
+        maps = _percentile_corrections(
             tile_paths,
             reference_tiles,
             crops,
@@ -552,7 +490,7 @@ def create_corrections(
             bg_len,
             zy_threshold_multiplier,
             settings,
-            os.path.join(output_dir, f"offset_fit_camera{camera_id}.yaml"),
+            os.path.join(output_dir, f"percentile_fit_camera{camera_id}.yaml"),
             fixed_offset,
         )
         for ch in todo:

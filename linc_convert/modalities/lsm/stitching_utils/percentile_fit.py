@@ -1,23 +1,17 @@
-"""Shared background offset and zy multipliers from tissue percentiles.
+"""Per-row zy multipliers from tissue percentiles, at a given background offset.
 
 Per row (a line of x values) of a tile this module keeps the background ``b`` (median
-of the trailing background columns), several percentiles ``q`` of the raw values of the
-row's tissue pixels (raw value >= ``median(b) * threshold_multiplier``) and the row's
-tissue fraction ``w``.
+of the trailing background columns), several percentiles ``q`` of the raw values of
+the row's tissue pixels (raw value >= ``median(b) * threshold_multiplier``) and the
+row's tissue fraction ``w``.
 
-A corrected row is ``(value - (b - offset)) * m`` with ONE ``offset`` shared by every
-row and one multiplier ``m`` per (z, y) shared by every tile. With
-``a = max(q - b + offset, 0)`` the model is ``a[c, p, z, y] = T[c, p] * g[z, y]`` with
-``g = 1 / m``: the corrected percentile ``T`` is the same for all rows of a tile. For
-a given offset ``g`` and ``T`` come from alternating closed-form updates minimising the
-weighted squared residual; the offset comes from a 1-D search, and ``m`` is scaled to
-a median of 1.
-
-A gain scales all percentiles of a row alike, while an offset shifts them by the same
-amount, so a wrong offset makes the ratio of the corrected percentiles depend on the
-row's gain. The right offset removes that row effect. The delete-one-tile jackknife
-standard error says whether the estimate is significant; the offset is only applied if
-it is significantly non-zero.
+A corrected row is ``(value - (b - offset)) * m`` with a given ``offset`` (the same
+for every row) and one multiplier ``m`` per (z, y) shared by every tile. With
+``a = max(q - b + offset, 0)`` the model is ``a[c, p, z, y] = T[c, p] *
+g[z, y]`` with ``g = 1 / m``: the corrected percentile ``T`` is the same for all rows
+of a tile. ``g`` and ``T`` come from alternating closed-form updates minimising the
+weighted squared residual, and ``m`` is scaled to a median of 1. Percentile levels
+that disagree with the others about the multipliers are left out.
 """
 
 import warnings
@@ -34,9 +28,7 @@ from linc_convert.modalities.lsm.stitching_utils.corrections import (
 )
 
 BLOCK_ELEMENTS = 2 * 10**7  # values read at a time while measuring percentiles
-BOUNDARY_FRACTION = 0.95  # an estimate beyond this share of the range is not used
-GRID_POINTS = 9  # coarse offset search points
-REFINE_STEPS = 10  # golden-section steps after the coarse search
+LOW_FRACTION = 0.5  # values below this share of the typical low level skip the test
 ALS_ITERATIONS = 6  # alternating updates of the row multipliers and tile levels
 
 
@@ -46,25 +38,12 @@ class PercentileSettings:
 
     Parameters
     ----------
-    low, high : float
-        Percentiles (0-100) of the tissue pixels of each row (used when
-        ``percentiles`` is not given).
-    percentiles : tuple of float, optional
-        Two or more increasing percentiles (0-100) instead of ``low`` / ``high``.
+    percentiles : tuple of float
+        Two or more increasing percentiles (0-100) of the tissue pixels of each row.
     max_columns : int
         At most this many x columns (evenly strided) are read per row.
     min_pixels : int
         A row needs at least this many tissue pixels among them.
-    max_offset_fraction : float
-        The offset is searched within +- this fraction of the typical corrected
-        high percentile.
-    min_significance : float
-        Standard errors the estimate must differ from 0 to be applied.
-    max_offset : float, optional
-        Upper bound of the offset search (0: only negative offsets). None: no bound.
-    min_offset : float, optional
-        Lower bound of the offset search (0: only positive offsets). A positive
-        offset takes less background off (brighter). None: no bound.
     column_mask_fraction : float, optional
         If given, every row of a tile is measured on the same x columns (see
         ``corrections.keep_columns``). None: judge every pixel on its own, with
@@ -79,23 +58,17 @@ class PercentileSettings:
         Outlier exclusion never leaves fewer levels than this.
     """
 
-    low: float = 30.0
-    high: float = 70.0
+    percentiles: Tuple[float, ...] = (30.0, 70.0)
     max_columns: int = 512
     min_pixels: int = 8
-    max_offset_fraction: float = 0.5
-    min_significance: float = 2.0
-    max_offset: Optional[float] = None
-    min_offset: Optional[float] = None
-    percentiles: Optional[Tuple[float, ...]] = None
     column_mask_fraction: Optional[float] = None
     exclude_outlier_levels: bool = True
     outlier_k: float = 4.0
     min_levels: int = 5
 
     def levels(self) -> Tuple[float, ...]:
-        """The percentiles used: ``percentiles`` if given, else ``(low, high)``."""
-        levels = tuple(self.percentiles) if self.percentiles else (self.low, self.high)
+        """The percentiles used, checked to be increasing within 0-100."""
+        levels = tuple(self.percentiles)
         if (
             len(levels) < 2
             or list(levels) != sorted(set(levels))
@@ -128,25 +101,17 @@ class TileStats:
 
 @dataclass
 class PercentileFit:
-    """Result of ``fit_offset``.
+    """Result of ``fit_multipliers``.
 
-    ``offset`` is the applied value (0 if not significant); ``estimate`` and
-    ``standard_error`` describe the fit; ``tile_estimates`` are the delete-one-tile
-    estimates; ``multiplier`` is (Z, Y), NaN where no tile has tissue in the row;
-    ``objective_*`` are the row-effect F statistic at offset 0 and at the estimate
-    (about 1 when no row effect is left).
+    ``multiplier`` is (Z, Y), NaN where no tile has tissue in the row;
+    ``rows_used`` counts, per tile, the rows used and ``rows_total`` all rows;
+    ``levels`` are the percentiles, ``excluded_levels`` those left out and
+    ``level_residuals`` the residual of each level.
     """
 
-    offset: float
-    estimate: float
-    standard_error: float
     multiplier: np.ndarray
-    tile_estimates: List[float] = field(default_factory=list)
-    objective_zero: float = float("nan")
-    objective_estimate: float = float("nan")
     rows_used: List[int] = field(default_factory=list)
     rows_total: int = 0
-    search_limit: float = float("nan")
     levels: List[float] = field(default_factory=list)
     excluded_levels: List[float] = field(default_factory=list)
     level_residuals: List[float] = field(default_factory=list)
@@ -252,15 +217,13 @@ def _solve(
     weights: np.ndarray,
     offset: float,
     iterations: int = ALS_ITERATIONS,
-) -> Tuple[np.ndarray, float]:
-    """Fit multipliers and tile levels for a fixed offset; score the offset.
+) -> np.ndarray:
+    """Fit the multipliers and tile levels.
 
-    With ``a = q - b + offset`` the model is ``a * m = T`` (``T`` per tile and
-    percentile, ``m`` per row), fitted by alternating least squares on the relative
-    residual ``a * m / T - 1`` with ``m`` scaled to median 1. The score is the negative
-    log-likelihood for noise proportional to ``T / m``:
-    ``0.5 * log(weighted mean of residual ** 2) + weighted mean of log(T / m)``,
-    which does not favour an offset just for its scale.
+    The model is ``a * m = T`` with ``a = q - b + offset`` (``T`` per tile and
+    percentile,
+    ``m`` per row), fitted by alternating least squares on the relative residual
+    ``a * m / T - 1`` with ``m`` scaled to median 1.
 
     Parameters
     ----------
@@ -268,18 +231,17 @@ def _solve(
         ``q - b`` of shape (C, K, Z, Y), NaN where the row has no tissue.
     weights : numpy.ndarray
         Weight of every value (C, K, Z, Y): the row's tissue fraction, 0 for values
-        left out. Values must stay positive after adding ``offset``.
+        left out. Values must be positive after adding ``offset``.
     offset : float
-        The offset.
+        The background offset.
     iterations : int
         Alternating least-squares updates.
 
     Returns
     -------
-    multiplier : numpy.ndarray
-        ``m`` (Z, Y), median 1 over the rows used; NaN where no value is used.
-    score : float
-        The score (``inf`` if a tile has no values or a value is not positive).
+    numpy.ndarray
+        ``m`` (Z, Y), median 1 over the rows used; NaN where no value is used (all
+        NaN if a tile has no values or a value is not positive).
     """
     n_z, n_y = weights.shape[2:]
     nan_m = np.full((n_z, n_y), np.nan, dtype=np.float32)
@@ -287,7 +249,7 @@ def _solve(
     w = np.where(used, weights, 0.0).astype(np.float32)
     a = np.where(used, lines + np.float32(offset), 1.0).astype(np.float32)
     if np.any(a[used] <= 0) or not np.all(w.sum(axis=(1, 2, 3)) > 0):
-        return nan_m, float("inf")
+        return nan_m
     rows = w.sum(axis=(0, 1)) > 0
     m = np.ones((n_z, n_y), dtype=np.float32)
     target = (w * a).sum(axis=(2, 3)) / np.maximum(w.sum(axis=(2, 3)), 1e-12)
@@ -300,106 +262,12 @@ def _solve(
             m = np.where(den > 0, num / den, 1.0).astype(np.float32)
         median = float(np.median(m[rows]))
         if not median > 0:
-            return nan_m, float("inf")
+            return nan_m
         m = m / median
         wm = w * m
         target = (wm * a).sum(axis=(2, 3)) / np.maximum(w.sum(axis=(2, 3)), 1e-12)
         target = np.where(w.sum(axis=(2, 3)) > 0, target, target[target > 0].mean())
-    resid = a * m[None, None] / target[:, :, None, None] - 1.0
-    total = float(w.sum())
-    mean_sq = float((w * resid**2).sum() / total)
-    log_m = np.log(np.maximum(m, 1e-12))[None, None]
-    log_term = float((w * (np.log(target)[:, :, None, None] - log_m)).sum() / total)
-    score = 0.5 * np.log(max(mean_sq, 1e-30)) + log_term
-    return np.where(rows, m, np.nan).astype(np.float32), float(score)
-
-
-def _row_effect_f(y: np.ndarray, used: np.ndarray, weights: np.ndarray) -> float:
-    """Weighted between-row over within-row mean square of ``y`` (C, Z, Y)."""
-    w = np.where(used, weights, 0.0).astype(np.float64)
-    y = np.where(used, y, 0.0)
-    tile_w = w.sum(axis=(1, 2))
-    if not np.all(tile_w > 0):
-        return float("inf")
-    y = y - ((w * y).sum(axis=(1, 2)) / tile_w)[:, None, None]
-    y = np.where(used, y, 0.0)
-    n_seen = used.sum(axis=0)
-    row_w = w.sum(axis=0)
-    multi = n_seen >= 2
-    if multi.sum() < 3:
-        return float("inf")
-    row_mean = np.where(multi, (w * y).sum(axis=0) / np.maximum(row_w, 1e-12), 0.0)
-    between = float((row_w * row_mean**2)[multi].sum()) / (multi.sum() - 1)
-    within_ss = float((w * (y - row_mean[None]) ** 2)[:, multi].sum())
-    within_df = float((n_seen[multi] - 1).sum())
-    if within_df <= 0 or within_ss <= 0:
-        return float("inf")
-    return between / (within_ss / within_df)
-
-
-def _ratio_f(lines: np.ndarray, weights: np.ndarray, offset: float) -> float:
-    """Row-effect F statistic of the percentile log-ratios at a given offset.
-
-    For every percentile ``k`` above the lowest let
-    ``y_k = log((q_k - b + offset) / (q_0 - b + offset))``. At the right offset
-    ``y_k`` does not depend on the row's gain; at a wrong one the gain moves ``y_k``
-    of all tiles of a row alike (a row effect). The statistic is the weighted
-    between-row over within-row mean square of ``y_k``, averaged over ``k``: about 1
-    at the right offset, larger otherwise.
-
-    Parameters
-    ----------
-    lines : numpy.ndarray
-        ``q - b`` (C, K, Z, Y).
-    weights : numpy.ndarray
-        Weight per tile and row (C, Z, Y), or per value (C, K, Z, Y) of which the
-        smallest is used. All percentiles must stay positive after adding ``offset``.
-    offset : float
-        The offset.
-
-    Returns
-    -------
-    float
-        ``inf`` if there are too few rows seen in at least two tiles.
-    """
-    if weights.ndim == 4:
-        weights = weights.min(axis=1)
-    base = lines[:, 0] + offset
-    scores = []
-    for k in range(1, lines.shape[1]):
-        with np.errstate(invalid="ignore", divide="ignore"):
-            y = np.log((lines[:, k] + offset) / base)
-        scores.append(_row_effect_f(y, (weights > 0) & np.isfinite(y), weights))
-    return float(np.mean(scores))
-
-
-def _search(lines: np.ndarray, weights: np.ndarray, low: float, high: float) -> float:
-    """Find the offset in ``[low, high]`` that minimises the objective.
-
-    Coarse grid, then golden-section refinement around the best grid point.
-    """
-
-    def objective(o: float) -> float:
-        return _ratio_f(lines, weights, o)
-
-    grid = np.linspace(low, high, GRID_POINTS)
-    values = [objective(o) for o in grid]
-    best = int(np.argmin(values))
-    lo = grid[max(best - 1, 0)]
-    hi = grid[min(best + 1, GRID_POINTS - 1)]
-    phi = (np.sqrt(5.0) - 1.0) / 2.0
-    c, d = hi - phi * (hi - lo), lo + phi * (hi - lo)
-    fc, fd = objective(c), objective(d)
-    for _ in range(REFINE_STEPS):
-        if fc < fd:
-            hi, d, fd = d, c, fc
-            c = hi - phi * (hi - lo)
-            fc = objective(c)
-        else:
-            lo, c, fc = c, d, fd
-            d = lo + phi * (hi - lo)
-            fd = objective(d)
-    return float(0.5 * (lo + hi))
+    return np.where(rows, m, np.nan).astype(np.float32)
 
 
 def level_residuals(
@@ -444,7 +312,7 @@ def outlier_levels(
     weights : numpy.ndarray
         Weight per value (C, K, Z, Y).
     offset : float
-        The offset.
+        The background offset.
     k : float, default=4.0
         Robust standard deviations above the median residual.
     min_levels : int, default=5
@@ -470,7 +338,7 @@ def outlier_levels(
         for i in active:
             w_i = weights.copy()
             w_i[:, i] = 0.0
-            m, _ = _solve(lines, w_i, offset)
+            m = _solve(lines, w_i, offset)
             only = np.zeros_like(weights)
             only[:, i] = weights[:, i]
             res[i] = level_residuals(lines, only, offset, m)[i]
@@ -497,137 +365,66 @@ def outlier_levels(
     return excluded, weights, shown
 
 
-def fit_offset(
+def fit_multipliers(
     tiles: List[TileStats],
     settings: Optional[PercentileSettings] = None,
-    fixed_offset: Optional[float] = None,
+    offset: float = 0.0,
 ) -> PercentileFit:
-    """Fit the shared offset and the (z, y) multipliers.
+    """Fit the (z, y) multipliers of one channel at a given background offset.
 
     Parameters
     ----------
     tiles : list of TileStats
-        The reference tiles of one channel (at least 2; 3 or more give a
-        standard error).
+        The reference tiles of one channel.
     settings : PercentileSettings, optional
         Fit settings.
-    fixed_offset : float, optional
-        Skip the search and the significance test and solve the multipliers at
-        this offset (used to compare offsets); ``estimate`` is then this value
-        and the standard error is NaN.
+    offset : float, default=0.0
+        Background offset: a positive value subtracts less background.
 
     Returns
     -------
     PercentileFit
-        The offset is applied (``offset``) only if ``|estimate| >=
-        min_significance * standard_error``; the multipliers are always solved
-        at the applied offset.
+        The multipliers (NaN everywhere if no row has tissue) and which percentile
+        levels were left out.
     """
     settings = settings or PercentileSettings()
     lines, tissue = _stack(tiles)
     n_tiles = len(tiles)
     _, n_z, n_y = tissue.shape
+    nan_m = np.full((n_z, n_y), np.nan, dtype=np.float32)
 
     valid_high = lines[:, -1][tissue > 0]
     typical = float(np.median(valid_high)) if valid_high.size else float("nan")
     if not np.isfinite(typical) or typical <= 0:
-        nan_m = np.full((n_z, n_y), np.nan, dtype=np.float32)
-        return PercentileFit(0.0, float("nan"), float("nan"), nan_m)
+        return PercentileFit(nan_m)
     valid_low = lines[:, 0][tissue > 0]
-    limit = settings.max_offset_fraction * float(np.median(valid_low))
+    limit = LOW_FRACTION * float(np.median(valid_low))
     if not limit > 0:
-        nan_m = np.full((n_z, n_y), np.nan, dtype=np.float32)
-        return PercentileFit(0.0, float("nan"), float("nan"), nan_m)
-    # values clipped at the most negative offset of the search are left out
+        return PercentileFit(nan_m)
+    # values far below the typical low level are left out of the outlier test
     weights = np.where(lines > limit, tissue[:, None], 0.0).astype(np.float32)
 
-    # search range [bottom, top] within +-limit
-    bottom, top = offset_range(limit, settings.min_offset, settings.max_offset)
-    estimate = (
-        float(fixed_offset)
-        if fixed_offset is not None
-        else _search(lines, weights, bottom, top)
-    )
     excluded: List[int] = []
     shown = np.full(lines.shape[1], np.nan)
     if settings.exclude_outlier_levels:
         excluded, weights, shown = outlier_levels(
-            lines, weights, estimate, settings.outlier_k, settings.min_levels
+            lines, weights, offset, settings.outlier_k, settings.min_levels
         )
-        if excluded and fixed_offset is None:
-            estimate = _search(lines, weights, bottom, top)
-    objective_zero = _ratio_f(lines, weights, 0.0)
-    objective_estimate = _ratio_f(lines, weights, estimate)
 
-    tile_estimates: List[float] = []
-    se = float("nan")
-    if n_tiles >= 3 and fixed_offset is None:
-        for leave in range(n_tiles):
-            keep = [i for i in range(n_tiles) if i != leave]
-            tile_estimates.append(_search(lines[keep], weights[keep], bottom, top))
-        e = np.asarray(tile_estimates)
-        se = float(np.sqrt((n_tiles - 1) / n_tiles * np.sum((e - e.mean()) ** 2)))
-
-    # an estimate at the end of the search range is not identified: not applied
-    interior = (estimate > -BOUNDARY_FRACTION * limit or bottom > -limit) and (
-        estimate < BOUNDARY_FRACTION * limit or top < limit
-    )
-    significant = (
-        interior
-        and np.isfinite(se)
-        and se > 0
-        and abs(estimate) >= settings.min_significance * se
-    )
-    applied = (
-        float(fixed_offset)
-        if fixed_offset is not None
-        else float(estimate)
-        if significant
-        else 0.0
-    )
-    final_weights = np.where(lines + applied > MIN_SCALER, tissue[:, None], 0.0)
+    final_weights = np.where(lines + offset > MIN_SCALER, tissue[:, None], 0.0)
     if excluded:
         final_weights[:, excluded] = 0.0
-    multiplier, _ = _solve(lines, final_weights.astype(np.float32), applied)
+    multiplier = _solve(lines, final_weights.astype(np.float32), offset)
     rows_used = [int((final_weights[i].min(axis=0) > 0).sum()) for i in range(n_tiles)]
+    levels = settings.levels()
     return PercentileFit(
-        applied,
-        float(estimate),
-        se,
         multiplier,
-        tile_estimates,
-        float(objective_zero),
-        float(objective_estimate),
         rows_used,
         n_z * n_y,
-        float(limit),
-        list(settings.levels()),
-        [float(settings.levels()[i]) for i in excluded],
+        list(levels),
+        [float(levels[i]) for i in excluded],
         [float(v) for v in shown],
     )
-
-
-def offset_range(
-    limit: float, lower: Optional[float] = None, upper: Optional[float] = None
-) -> Tuple[float, float]:
-    """Search range ``(bottom, top)``: ``[-limit, limit]`` cut to ``[lower, upper]``.
-
-    A bound outside that range gives the ``limit``-wide interval next to the bound.
-
-    Raises
-    ------
-    ValueError
-        If ``lower > upper``.
-    """
-    if lower is not None and upper is not None and lower > upper:
-        raise ValueError(f"min offset {lower:g} is above max offset {upper:g}")
-    top = limit if upper is None else min(limit, float(upper))
-    bottom = -limit if lower is None else max(-limit, float(lower))
-    if upper is not None and top < bottom:  # the whole usual range is above the bound
-        bottom = top - limit
-    if lower is not None and bottom > top:  # ... or below it
-        top = bottom + limit
-    return bottom, top
 
 
 def multiplier_to_scaler(multiplier: np.ndarray) -> np.ndarray:
