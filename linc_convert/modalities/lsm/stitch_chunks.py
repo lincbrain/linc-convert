@@ -535,7 +535,7 @@ def _stitch_bands(
     def finish_oldest() -> None:
         band, futures = pending.pop(0)
         print(f"  waiting for band {band + 1}/{n_bands}", flush=True)
-        progress(futures, notebook=False)
+        progress(futures, notebook=False, interval="10s")
         for fut in futures:
             fut.result()
         print(flush=True)
