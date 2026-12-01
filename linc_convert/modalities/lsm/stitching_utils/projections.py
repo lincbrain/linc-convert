@@ -338,7 +338,7 @@ def project(zarr_dir: str, kinds: Sequence[str], group: str = "0", memory_gb: in
     client = start_dask(memory_gb, task_gb=task_gb, reserve_gb=keep_gb)
     try:
         future = client.compute(stacked)
-        progress(future, notebook=False)
+        progress(future, notebook=False, interval="10s")
         print(flush=True)
         result = np.asarray(client.gather(future), dtype=np.float32)
     finally:

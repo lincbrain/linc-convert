@@ -473,7 +473,7 @@ def _stitch_bands(first_band: int, n: int, sy: int, z_out: int,
     def finish_oldest() -> None:
         band, futures = pending.pop(0)
         print(f"  waiting for band {band + 1}/{n_bands}", flush=True)
-        progress(futures, notebook=False)
+        progress(futures, notebook=False, interval="10s")
         for fut in futures:
             fut.result()
         print(flush=True)
@@ -798,7 +798,7 @@ def stitch_channel(
             idx, futures, _ = pending.pop(0)
             if futures:
                 print(f"  waiting for chunk {idx + 1}/{n}", flush=True)
-                progress(futures, notebook=False)
+                progress(futures, notebook=False, interval="10s")
                 for fut in futures:
                     fut.result()
                 print(flush=True)
