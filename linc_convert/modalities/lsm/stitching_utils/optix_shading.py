@@ -87,7 +87,8 @@ def _resize(arr: np.ndarray, shape: Tuple[int, int]) -> np.ndarray:
 
 def fit_maps(method: str, frames: np.ndarray, dark: Optional[np.ndarray] = None,
              gain: Optional[float] = None, max_iterations: Optional[int] = None,
-             dark_source: str = "estimate") -> Tuple[np.ndarray, np.ndarray]:
+             dark_source: str = "estimate",
+             curvature_axes: Sequence[int] = (0,)) -> Tuple[np.ndarray, np.ndarray]:
     """Fit an optix estimator to frames (n, z, y) and return ``(noise, scaler)`` maps (z, y).
 
     Parameters
@@ -106,6 +107,11 @@ def fit_maps(method: str, frames: np.ndarray, dark: Optional[np.ndarray] = None,
     dark_source : {"estimate", "noise_map"}, default="estimate"
         Where ``noise`` comes from for ``cidre`` / ``gamma_mixture``: the estimator's own dark
         (offset) or the measured ``dark`` map. ``illumination`` always uses the map.
+    curvature_axes : sequence of int, default=(0,)
+        ``cidre`` only: axes of the (z, y) frames whose second derivative the CIDRE
+        smoothness penalty uses. ``(0,)`` (z only) means the penalty does not apply across
+        y, the chunk's lateral axis, so the flat field may vary freely along y;
+        ``(0, 1)`` is the usual Laplacian. Needs an optix version with ``curvature_axes``.
 
     Returns
     -------
@@ -129,7 +135,8 @@ def fit_maps(method: str, frames: np.ndarray, dark: Optional[np.ndarray] = None,
     kw = {} if max_iterations is None else {"max_iterations": int(max_iterations)}
     if method == "cidre":
         data = torch.from_numpy(frames.astype(np.float64))
-        est = CIDRE(dtype=torch.float64, **kw).fit(data)
+        est = CIDRE(dtype=torch.float64, curvature_axes=tuple(curvature_axes),
+                    **kw).fit(data)
     elif method == "illumination":
         if dark is None:
             raise ValueError("illumination needs a dark / noise map")

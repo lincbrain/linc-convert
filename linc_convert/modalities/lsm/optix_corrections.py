@@ -72,7 +72,8 @@ def optix_corrections_cmd(
     min_frame_signal: float = 0.3, background_length: int = 5000,
     zy_threshold_multiplier: float = 1.1, crop_kind: str = "stitchingCrop",
     gain: Optional[float] = None, max_iterations: Optional[int] = None,
-    dark_source: str = "estimate", only_channel: Optional[str] = None, force: bool = False,
+    dark_source: str = "estimate", curvature_axes: Optional[List[int]] = None,
+    only_channel: Optional[str] = None, force: bool = False,
     auto_reference_tiles: bool = False, n_reference_tiles: int = 8,
     min_tissue_fraction: float = 0.9, edge_margin: int = 3, auto_scan_layer: int = 3,
 ) -> None:
@@ -129,6 +130,9 @@ def optix_corrections_cmd(
         ``noise`` map of ``cidre`` / ``gamma_mixture``: the estimator's own dark, or the
         background map measured from the last x columns (as ``create_corrections`` does).
         Use ``noise_map`` if the estimated dark looks wrong (it needs background pixels).
+    curvature_axes : list of int, optional
+        ``cidre`` only: axes of the (z, y) frames in its smoothness penalty. Default ``[0]``
+        (z only: the penalty does not apply across y); ``[0, 1]`` is the usual Laplacian.
     only_channel : str, optional
         Only this channel of the camera.
     force : bool, default=False
@@ -186,7 +190,9 @@ def optix_corrections_cmd(
                                        min_frame_signal)
         noise_map, scaler = fit_maps(method, frames, dark=noise, gain=gain,
                                      max_iterations=max_iterations,
-                                     dark_source=dark_source)
+                                     dark_source=dark_source,
+                                     curvature_axes=(0,) if curvature_axes is None
+                                     else tuple(curvature_axes))
         target = crop_and_flip(open_tile_array(paths[0], layer, chunks=(128, 128, 128)),
                                crops[ch], flip, layer).shape[:2]
         noise_map, scaler = upsample_maps(noise_map, scaler, target)
