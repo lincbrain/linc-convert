@@ -72,6 +72,7 @@ nav:
   - Kinetix PRD (LSM) Conversion: lsm_prd.md
   - API: api/
   - Contribute: contribute.md
+  - Release Process: release.md
   - About: about.md
 
 extra:

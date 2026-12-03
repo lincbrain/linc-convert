@@ -81,3 +81,10 @@ ssh
 µm
 rsync
 zarrs
+HiP
+microtomography
+Zenodo
+DOI
+changelog
+Changelog
+GitHub
