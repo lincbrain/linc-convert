@@ -13,12 +13,14 @@ try:
         "strip",
         "stitch_strips",
         "create_corrections",
+        "cidre_corrections",
         "register_chunks",
         "register_channels",
         "stitch_chunks",
     ]
 
     from . import (
+        cidre_corrections,
         cli,
         create_corrections,
         mosaic,

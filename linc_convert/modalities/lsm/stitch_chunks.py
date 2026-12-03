@@ -23,8 +23,9 @@ For each channel of the camera and each chunk:
    metadata YAML, and optionally z as a function of y (``z += shear_z * y``, from
    register_chunks' ``dz`` when ``dz_as_shear_z`` is set). The chunk grows so
    nothing is cut off.
-4. Blend the overlap with the previous chunk (cosine ramp, or ``"linear"``, times
-   1/scaler confidence; ``"step"`` cuts at the midpoint of the overlap instead).
+4. Join the overlap with the previous chunk: ``"step"`` (default) cuts at the
+   midpoint of the overlap; ``"cosine"`` or ``"linear"`` blend it (times
+   1/scaler confidence).
 
 Optionally (``channel_registration``; in development, does not work yet) every
 channel is registered to a reference channel in the same resample as the skew.
@@ -681,7 +682,8 @@ def stitch_channel(
 
     def open_tile(path: str) -> da.Array:
         """Chunk as stitched; its x length is matched to the first chunk's if the
-        difference is within ``x_tol`` (z and y must agree)."""
+        difference is within ``x_tol`` (z and y must agree).
+        """
         arr = open_tile_exact(path)
         dx = arr.shape[2] - raw_shape[2]
         if dx != 0 and arr.shape[:2] == raw_shape[:2] and abs(dx) <= x_tol:
@@ -914,7 +916,7 @@ def stitch_chunks(
     projection_kinds: str = "max,min",
     projection_fraction: float = 0.1,
     projection_highpass_um: str = "10,20,20",
-    blend_ramp: str = "cosine",
+    blend_ramp: str = "step",
     channel_registration: Optional[str] = None,
     reference_channel: str = "488",
     reference_camera_id: int = 2,
@@ -998,10 +1000,10 @@ def stitch_chunks(
         ``"START,END"``: z planes (full-resolution pixels) left out at the start
         and end of z for the projections only. Existing projection TIFFs are not
         recomputed, so delete them to apply a new crop.
-    blend_ramp : {"cosine", "linear", "step"}, default="cosine"
-        Mix of the two chunks across an overlap: a raised cosine, linear, or
-        ``step`` (previous chunk up to the midpoint of the overlap, then the new
-        one). Resuming with another ramp starts again.
+    blend_ramp : {"cosine", "linear", "step"}, default="step"
+        Mix of the two chunks across an overlap: ``step`` (no blend: previous
+        chunk up to the midpoint of the overlap, then the new one), a raised
+        cosine, or linear. Resuming with another ramp starts again.
     channel_registration : str, optional
         In development, does not work yet. Register every channel to
         ``reference_channel`` while stitching. Path with ``{channel}`` of YAML
