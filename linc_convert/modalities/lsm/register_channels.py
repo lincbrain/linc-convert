@@ -24,8 +24,9 @@ Usage::
         --out "registration/slice131_{channel}.yaml"
 """
 
+import os
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 import cyclopts
 import dask
@@ -33,6 +34,7 @@ import numpy as np
 import yaml
 
 from linc_convert.modalities.lsm.cli import lsm
+from linc_convert.modalities.lsm.create_corrections import _level_settings
 from linc_convert.modalities.lsm.register_chunks import chunk_number
 from linc_convert.modalities.lsm.stitching_utils.io import (
     crop_and_flip,
@@ -52,6 +54,11 @@ from linc_convert.modalities.lsm.stitching_utils.sift_registration import (
     heldout_ncc,
     sift_register,
     to_full_resolution,
+)
+from linc_convert.modalities.lsm.stitching_utils.tile_selection import (
+    available_layer,
+    choose_reference_tiles,
+    tissue_row_fraction,
 )
 
 
@@ -138,6 +145,87 @@ def _region(
     return z0, z1, y0, y1
 
 
+def _auto_chunks(
+    input_path: str,
+    params: dict,
+    slice_number: int,
+    channels: List[str],
+    count: int,
+    min_tissue: float,
+    edge_margin: int,
+    scan_layer: int,
+    background_length: int,
+    zy_threshold_multiplier: float,
+    report_path: str,
+) -> List[int]:
+    """Pick the chunks with the most tissue in every channel (both cameras).
+
+    A chunk's score is the lowest tissue-row fraction over ``channels``; the chunks
+    are then chosen as for the CIDRE reference tiles (``choose_reference_tiles``).
+
+    Parameters
+    ----------
+    input_path : str
+        Slice folder.
+    params : dict
+        Scan metadata.
+    slice_number : int
+        Physical slice number.
+    channels : list of str
+        Every channel involved (reference included).
+    count : int
+        Number of chunks to pick.
+    min_tissue : float
+        Minimum tissue-row fraction of an eligible chunk.
+    edge_margin : int
+        Eligible chunks skipped at each end of the tissue run.
+    scan_layer : int
+        Pyramid level to scan (the highest that exists, up to this one).
+    background_length : int
+        Trailing x columns (full-resolution pixels) used for the noise floor.
+    zy_threshold_multiplier : float
+        Signal threshold multiplier.
+    report_path : str
+        YAML file that records the tissue fractions and the pick.
+
+    Returns
+    -------
+    list of int
+        Chosen chunk numbers, sorted.
+    """
+    fractions: Dict[int, float] = {}
+    for channel in channels:
+        cam = _camera_of(params, channel)
+        crop = get_crop(params, cam, slice_number, channel, "stitchingCrop", True)
+        flip = get_vertical_flip(params, cam)
+        chunks = _chunks_by_number(input_path, cam)
+        layer = available_layer(next(iter(chunks.values())), scan_layer)
+        bg_len, x_stride = _level_settings(background_length, layer)
+        for n, path in sorted(chunks.items()):
+            tile = open_tile_array(path, layer, chunks=(128, 128, 128))
+            frac = tissue_row_fraction(
+                crop_and_flip(tile, crop, flip, layer), bg_len,
+                zy_threshold_multiplier, x_stride,
+            )  # fmt: skip
+            fractions[n] = min(fractions.get(n, 1.0), frac)
+            print(f"  chunk {n}, channel {channel}: {frac:.0%} of rows in tissue",
+                  flush=True)  # fmt: skip
+    chosen = choose_reference_tiles(fractions, count, min_tissue, edge_margin)
+    print(f"[auto chunks] chunks for channel registration: {chosen}")
+    os.makedirs(os.path.dirname(report_path) or ".", exist_ok=True)
+    write_yaml(
+        report_path,
+        {
+            "chunks": chosen,
+            "scan_layer": layer,
+            "min_tissue": min_tissue,
+            "edge_margin": edge_margin,
+            "tissue_fraction": {int(k): round(v, 3) for k, v in fractions.items()},
+        },
+    )
+    return chosen
+
+
 register_channels = cyclopts.App(name="register_channels", help_format="markdown")
 lsm.command(register_channels)
 
@@ -151,7 +239,13 @@ def register_channels(
     channels: list[str],
     out: str,
     reference_channel: str = "488",
-    chunk_numbers: list[int],
+    chunk_numbers: Optional[list[int]] = None,
+    n_chunks: int = 5,
+    min_tissue_fraction: float = 0.85,
+    edge_margin: int = 3,
+    auto_scan_layer: int = 3,
+    background_length: int = 200,
+    zy_threshold_multiplier: float = 1.1,
     layer: int = 0,
     model: str = "scale_rotation",
     max_rotation_deg: float = 3.0,
@@ -182,9 +276,23 @@ def register_channels(
         Output path containing ``{channel}``, e.g. ``reg/slice131_{channel}.yaml``.
     reference_channel : str, default="488"
         Channel everything is registered to.
-    chunk_numbers : list of int
+    chunk_numbers : list of int, optional
         Chunk numbers (1 = chunk-0001) compared; the same number is read from both
-        cameras. Results are averaged, weighted by the held-out score.
+        cameras. Results are averaged, weighted by the held-out score. If not
+        given, the ``n_chunks`` chunks with the most tissue are used.
+    n_chunks : int, default=5
+        Chunks picked automatically (spread over the tissue-rich middle).
+    min_tissue_fraction : float, default=0.85
+        Minimum fraction of a chunk's rows in tissue (in every channel) for it to be
+        eligible.
+    edge_margin : int, default=3
+        Eligible chunks skipped at each end of the tissue run.
+    auto_scan_layer : int, default=3
+        Pyramid level scanned for tissue.
+    background_length : int, default=200
+        Trailing x columns (full-resolution pixels) used for the noise floor.
+    zy_threshold_multiplier : float, default=1.1
+        Tissue signal threshold multiplier.
     layer : int, default=0
         Pyramid level (0 = full resolution).
     model : str, default="scale_rotation"
@@ -215,15 +323,13 @@ def register_channels(
     Raises
     ------
     ValueError
-        If ``out`` has no ``{channel}``, no chunks are given, ``model`` is unknown,
-        or a channel or chunk is missing.
+        If ``out`` has no ``{channel}``, ``model`` is unknown, no chunk has enough
+        tissue, or a channel or chunk is missing.
     RuntimeError
         If SIFT finds no transform for a channel.
     """
     if "{channel}" not in out:
         raise ValueError("out must contain {channel}")
-    if not chunk_numbers:
-        raise ValueError("give at least one chunk number")
     if model not in MODELS:
         raise ValueError(f"model must be one of {MODELS}, got {model!r}")
     reference_channel = str(reference_channel)
@@ -232,6 +338,21 @@ def register_channels(
         params = yaml.safe_load(fh)
     ref_cam = _camera_of(params, reference_channel)
     ref_chunks = _chunks_by_number(input_path, ref_cam)
+    todo = [
+        c for c in channels
+        if c != reference_channel
+        and (force or not Path(out.format(channel=c)).exists())
+    ]  # fmt: skip
+    if not chunk_numbers and todo:
+        chunk_numbers = _auto_chunks(
+            input_path, params, slice_number, [reference_channel, *todo], n_chunks,
+            min_tissue_fraction, edge_margin, auto_scan_layer, background_length,
+            zy_threshold_multiplier,
+            os.path.join(
+                os.path.dirname(out.format(channel=channels[0])) or ".",
+                f"slice{int(slice_number):03d}_chunks.yaml",
+            ),
+        )  # fmt: skip
 
     for channel in channels:
         target = Path(out.format(channel=channel))
@@ -245,7 +366,7 @@ def register_channels(
         else:
             cam = _camera_of(params, channel)
             chunks = _chunks_by_number(input_path, cam)
-            for n in chunk_numbers:
+            for n in chunk_numbers or []:
                 if n not in chunks or n not in ref_chunks:
                     raise ValueError(
                         f"chunk {n} is missing for camera {cam} or "
