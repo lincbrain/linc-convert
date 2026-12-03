@@ -145,6 +145,59 @@ def _region(
     return z0, z1, y0, y1
 
 
+def tissue_fractions(
+    input_path: str,
+    params: dict,
+    slice_number: int,
+    channels: List[str],
+    scan_layer: int,
+    background_length: int,
+    zy_threshold_multiplier: float,
+) -> Dict[int, float]:
+    """Tissue-row fraction of every chunk: the lowest over ``channels``.
+
+    Parameters
+    ----------
+    input_path : str
+        Slice folder.
+    params : dict
+        Scan metadata.
+    slice_number : int
+        Physical slice number.
+    channels : list of str
+        Channels a chunk must have tissue in (they may sit on both cameras).
+    scan_layer : int
+        Pyramid level to scan (the highest that exists, up to this one).
+    background_length : int
+        Trailing x columns (full-resolution pixels) used for the noise floor.
+    zy_threshold_multiplier : float
+        Signal threshold multiplier.
+
+    Returns
+    -------
+    dict of int to float
+        Fraction of the rows of each chunk in tissue, by chunk number.
+    """
+    fractions: Dict[int, float] = {}
+    for channel in channels:
+        cam = _camera_of(params, channel)
+        crop = get_crop(params, cam, slice_number, channel, "stitchingCrop", True)
+        flip = get_vertical_flip(params, cam)
+        chunks = _chunks_by_number(input_path, cam)
+        layer = available_layer(next(iter(chunks.values())), scan_layer)
+        bg_len, x_stride = _level_settings(background_length, layer)
+        for n, path in sorted(chunks.items()):
+            tile = open_tile_array(path, layer, chunks=(128, 128, 128))
+            frac = tissue_row_fraction(
+                crop_and_flip(tile, crop, flip, layer), bg_len,
+                zy_threshold_multiplier, x_stride,
+            )  # fmt: skip
+            fractions[n] = min(fractions.get(n, 1.0), frac)
+            print(f"  chunk {n}, channel {channel}: {frac:.0%} of rows in tissue",
+                  flush=True)  # fmt: skip
+    return fractions
+
+
 def _auto_chunks(
     input_path: str,
     params: dict,
@@ -193,23 +246,10 @@ def _auto_chunks(
     list of int
         Chosen chunk numbers, sorted.
     """
-    fractions: Dict[int, float] = {}
-    for channel in channels:
-        cam = _camera_of(params, channel)
-        crop = get_crop(params, cam, slice_number, channel, "stitchingCrop", True)
-        flip = get_vertical_flip(params, cam)
-        chunks = _chunks_by_number(input_path, cam)
-        layer = available_layer(next(iter(chunks.values())), scan_layer)
-        bg_len, x_stride = _level_settings(background_length, layer)
-        for n, path in sorted(chunks.items()):
-            tile = open_tile_array(path, layer, chunks=(128, 128, 128))
-            frac = tissue_row_fraction(
-                crop_and_flip(tile, crop, flip, layer), bg_len,
-                zy_threshold_multiplier, x_stride,
-            )  # fmt: skip
-            fractions[n] = min(fractions.get(n, 1.0), frac)
-            print(f"  chunk {n}, channel {channel}: {frac:.0%} of rows in tissue",
-                  flush=True)  # fmt: skip
+    fractions = tissue_fractions(
+        input_path, params, slice_number, channels, scan_layer, background_length,
+        zy_threshold_multiplier,
+    )  # fmt: skip
     chosen = choose_reference_tiles(fractions, count, min_tissue, edge_margin)
     print(f"[auto chunks] chunks for channel registration: {chosen}")
     os.makedirs(os.path.dirname(report_path) or ".", exist_ok=True)
@@ -217,13 +257,57 @@ def _auto_chunks(
         report_path,
         {
             "chunks": chosen,
-            "scan_layer": layer,
+            "scan_layer": scan_layer,
             "min_tissue": min_tissue,
             "edge_margin": edge_margin,
             "tissue_fraction": {int(k): round(v, 3) for k, v in fractions.items()},
         },
     )
     return chosen
+
+
+def slab_x_planes(
+    nx: int,
+    layer: int,
+    x_min: Optional[float],
+    x_max: Optional[float],
+    n_slabs: int,
+    slab_thickness: int,
+) -> list[tuple[int, int]]:
+    """Return the ``(first, last + 1)`` x planes of slabs spread over an x range.
+
+    Parameters
+    ----------
+    nx : int
+        Number of x planes of the chunk at ``layer``.
+    layer : int
+        Pyramid level.
+    x_min, x_max : float, optional
+        x range in full-resolution planes (``x_max`` exclusive); default all of x.
+    n_slabs : int
+        Number of slabs.
+    slab_thickness : int
+        x planes (of ``layer``) in each slab.
+
+    Returns
+    -------
+    list of tuple of int
+        x plane range of every slab at ``layer``.
+
+    Raises
+    ------
+    ValueError
+        If the x range is shorter than one slab.
+    """
+    f = 2**layer
+    lo = 0 if x_min is None else int(np.ceil(x_min / f))
+    hi = nx if x_max is None else min(nx, int(x_max // f))
+    if hi - lo < slab_thickness:
+        raise ValueError(f"x range {lo}:{hi} (layer {layer}) is shorter than one slab")
+    half = slab_thickness // 2
+    centres = np.linspace(lo + half, hi - slab_thickness + half, n_slabs)
+    starts = np.maximum(np.round(centres).astype(int) - half, 0)
+    return [(int(s), int(s) + slab_thickness) for s in starts]
 
 
 register_channels = cyclopts.App(name="register_channels", help_format="markdown")
@@ -473,16 +557,8 @@ def _register_chunk(
         NCC of the difference-of-Gaussian images), ``identity`` (the same without
         the transform) and ``info`` (matches, inliers, rms_px).
     """
-    f = 2**layer
     nx = open_tile_array(ref_path, layer).shape[2]
-    lo = 0 if x_min is None else int(np.ceil(x_min / f))
-    hi = nx if x_max is None else min(nx, int(x_max // f))
-    if hi - lo < slab_thickness:
-        raise ValueError(f"x range {lo}:{hi} (layer {layer}) is shorter than one slab")
-    half = slab_thickness // 2
-    centres = np.linspace(lo + half, hi - slab_thickness + half, n_slabs)
-    starts = np.round(centres).astype(int) - half
-    x_planes = [(int(s), int(s) + slab_thickness) for s in np.maximum(starts, 0)]
+    x_planes = slab_x_planes(nx, layer, x_min, x_max, n_slabs, slab_thickness)
     ref = load_slabs(
         ref_path, ref_cam, ref_channel, slice_number, params, layer, x_planes
     )
