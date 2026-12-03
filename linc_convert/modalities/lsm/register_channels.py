@@ -326,7 +326,8 @@ def register_channels(
         If ``out`` has no ``{channel}``, ``model`` is unknown, no chunk has enough
         tissue, or a channel or chunk is missing.
     RuntimeError
-        If SIFT finds no transform for a channel.
+        If SIFT finds no transform on any chunk of a channel (chunks that fail
+        are skipped with a warning).
     """
     if "{channel}" not in out:
         raise ValueError("out must contain {channel}")
@@ -361,6 +362,7 @@ def register_channels(
             continue
         print(f"=== channel {channel} -> {reference_channel} ===")
         results: list[dict[str, Any]] = []
+        skipped: list[dict[str, Any]] = []
         if channel == reference_channel:
             affine = np.eye(4)
         else:
@@ -372,14 +374,25 @@ def register_channels(
                         f"chunk {n} is missing for camera {cam} or "
                         f"camera {ref_cam} in {input_path}"
                     )
-                results.append(
-                    _register_chunk(
-                        n, ref_chunks[n], chunks[n], ref_cam, cam, reference_channel,
-                        channel, slice_number, params, layer, model, max_rotation_deg,
-                        x_min, x_max, n_slabs, slab_thickness, z_trim_start,
-                        z_trim_end, epsilon, iterations, min_inliers,
-                    )
-                )  # fmt: skip
+                try:
+                    results.append(
+                        _register_chunk(
+                            n, ref_chunks[n], chunks[n], ref_cam, cam,
+                            reference_channel, channel, slice_number, params, layer,
+                            model, max_rotation_deg, x_min, x_max, n_slabs,
+                            slab_thickness, z_trim_start, z_trim_end, epsilon,
+                            iterations, min_inliers,
+                        )
+                    )  # fmt: skip
+                except RuntimeError as err:
+                    print(f"  WARNING: skipping chunk {n}: {err}", flush=True)
+                    skipped.append({"chunk": int(n), "reason": str(err)})
+            if not results:
+                raise RuntimeError(
+                    f"channel {channel}: SIFT failed on every chunk "
+                    f"({[s['chunk'] for s in skipped]}); try other chunks, a larger "
+                    "min_tissue_fraction or max_rotation_deg"
+                )
             quality = np.array([r["quality"] for r in results], dtype=float)
             w = np.where(np.isfinite(quality) & (quality > 0), quality, 0.0)
             if w.sum() == 0:
@@ -398,6 +411,7 @@ def register_channels(
                 "frames, channel -> reference",
                 "affine": [[float(v) for v in row] for row in affine],
                 "layer": int(layer),
+                "skipped_chunks": skipped if channel != reference_channel else [],
                 "chunks": [
                     {
                         "chunk": int(r["chunk"]),
