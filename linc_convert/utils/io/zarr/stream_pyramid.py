@@ -259,6 +259,9 @@ class ShardAppendSink:
         self.key = inner.metadata.chunk_key_encoding.encode_chunk_key
         # shards open in the current shard row along z: (sy, sx) -> state
         self._open: dict[tuple[int, int], dict] = {}
+        # every shard state created, so `abort` can close the files of
+        # shards that were never sealed (including ones no longer in `_open`)
+        self._states: list[dict] = []
         self._shard_z: Optional[int] = None
         self._queued: deque = deque()  # (z0, n, encode futures), in order
         self._io = ThreadPoolExecutor(1)
@@ -277,6 +280,7 @@ class ShardAppendSink:
                 index=np.full(self.cps + (2,), MAX_UINT_64, dtype="<u8"),
             )
             self._open[(sy, sx)] = st
+            self._states.append(st)
         return st
 
     @staticmethod
@@ -398,12 +402,20 @@ class ShardAppendSink:
         self._io.shutdown()
 
     def abort(self) -> None:
-        """Stop the I/O thread without publishing incomplete shards."""
+        """Stop the I/O thread and close shard files that were not sealed.
+
+        Their `.partial` files stay on disk, unpublished; closing them lets
+        the caller delete the output (on Windows, open files cannot be).
+        """
         for _, _, futs in self._queued:
             for fut in futs:
                 fut.cancel()
         self._queued.clear()
         self._io.shutdown(wait=True, cancel_futures=True)
+        for st in self._states:  # the I/O thread has stopped
+            if st["fh"] is not None and not st["fh"].closed:
+                st["fh"].close()
+        self._states.clear()
 
 
 def _resolved(value: object) -> Future:

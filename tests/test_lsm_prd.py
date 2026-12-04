@@ -527,6 +527,80 @@ def test_prd_export_rebuilds_identical_files(tmp_path, real):
             start += f["frames"]
 
 
+# --------------------------------------------------------------------------
+# failed or interrupted conversions
+# --------------------------------------------------------------------------
+def _fail_on_read(monkeypatch, n: int) -> None:
+    """Make the `n`-th `read_frames` call raise, like a full disk mid-run."""
+    real = PrdSetInterpreter.read_frames
+    calls = []
+
+    def flaky(self, start, stop, out=None):
+        calls.append(start)
+        if len(calls) == n:
+            raise OSError("simulated failure")
+        return real(self, start, stop, out)
+
+    monkeypatch.setattr(PrdSetInterpreter, "read_frames", flaky)
+
+
+@pytest.mark.parametrize("fail_in", ["read", "metadata"])
+def test_prd_failed_conversion_leaves_no_output(tmp_path, monkeypatch, fail_in):
+    """An error mid-run leaves neither `out` nor `out.partial` behind."""
+    from linc_convert.utils.io.zarr.abc import ZarrGroup
+
+    _write_prd_set(tmp_path / "in", [37, 37, 11], 21, 34)
+    if fail_in == "read":
+        _fail_on_read(monkeypatch, 4)
+    else:
+        def fail(*args, **kwargs):
+            raise OSError("simulated failure")
+        monkeypatch.setattr(ZarrGroup, "write_ome_metadata", fail)
+    out = tmp_path / "o.ome.zarr"
+    with pytest.raises(OSError, match="simulated failure"):
+        _convert(str(tmp_path / "in"), out=str(out), chunk=(4,), shard=(8,))
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["in"]
+
+
+def test_prd_failed_overwrite_keeps_previous_output(tmp_path, monkeypatch):
+    """With --overwrite, the old output is only replaced by a finished one."""
+    _write_prd_set(tmp_path / "in", [37, 37, 11], 21, 34)
+    out = tmp_path / "o.ome.zarr"
+    _convert(str(tmp_path / "in"), out=str(out), chunk=(4,), shard=(8,))
+    before = zarr.open_group(str(out))["0"][:]
+    with pytest.raises(FileExistsError):
+        _convert(str(tmp_path / "in"), out=str(out), chunk=(4,), shard=(8,))
+    _fail_on_read(monkeypatch, 4)
+    with pytest.raises(OSError, match="simulated failure"):
+        _convert(str(tmp_path / "in"), out=str(out), chunk=(4,), shard=(8,),
+                 overwrite=True)
+    group = zarr.open_group(str(out))
+    assert "ome" in group.attrs
+    np.testing.assert_array_equal(group["0"][:], before)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["in", "o.ome.zarr"]
+
+
+def test_stream_writer_abort_closes_shard_files(tmp_path):
+    """`abort` closes the files of shards that were never sealed."""
+    from linc_convert.utils.io.zarr.stream_pyramid import ShardAppendSink
+    from linc_convert.utils.zarr_config import ZarrConfig
+
+    cfg = ZarrConfig(chunk=(4,), shard=(16,), overwrite=True)
+    g = prd.from_config(str(tmp_path / "a.zarr"), cfg)
+    w = prd.StreamingPyramidWriter(g, (37, 21, 34), np.uint16, cfg, max_workers=2)
+    sink = w.sinks[0]
+    assert isinstance(sink, ShardAppendSink)
+    frames = np.ones((w.unit[0], 21, 34), np.uint16)
+    for _ in range(3):  # inside the first shard row: nothing sealed yet
+        w.write_frames(frames)
+    sink._throttle(0)  # let the I/O thread append
+    assert list(tmp_path.rglob("*.partial"))
+    states = list(sink._open.values())  # shards of the unfinished row
+    assert any(st["fh"] is not None and not st["fh"].closed for st in states)
+    w.shutdown()
+    assert all(st["fh"] is None or st["fh"].closed for st in states)
+
+
 def test_prd_voxel_size_required(tmp_path):
     _write_prd_set(tmp_path / "scan", [5], 3, 4)
     with pytest.raises(ValueError, match="Voxel size unknown"):
