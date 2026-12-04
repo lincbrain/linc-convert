@@ -15,6 +15,7 @@ import math
 import os
 import platform
 import re
+import shutil
 import sys
 import sysconfig
 from dataclasses import replace
@@ -131,7 +132,6 @@ def convert(
             reader.shape, reader.dtype, zarr_config, _parse_size(max_shard_size)))
         logger.info("Shard shape %s", zarr_config.shard)
 
-    zgroup = from_config(general_config.out, zarr_config)
     logger.info(general_config.out)
 
     if workers is None:
@@ -158,38 +158,77 @@ def convert(
         workers, slab_depth = planned, slab_depth or depth
         logger.info("Using %d worker(s), slab depth %d to fit %.1f GiB",
                     workers, slab_depth, max_memory)
-    writer = StreamingPyramidWriter(
-        zgroup, reader.shape, reader.dtype, zarr_config,
-        levels=zarr_config.levels, max_workers=workers,
-        slab_depth=slab_depth,
-    )
-    with tqdm.tqdm(total=reader.shape[0], unit="frame") as pbar:
-        stream_volume(writer, reader.read_frames, pbar.update)
 
-    reader.capture.finish()
-    _write_prd_group(general_config.out, inp, reader, info_path, info)
-    if verify:
-        _verify_level0(reader, zgroup["0"])
-
-    voxel_size = list(map(float, reversed(voxel_size)))
-
-    logger.info("Write OME-Zarr multiscale metadata")
-    zgroup.write_ome_metadata(
-            axes=["z", "y", "x"],
-            space_scale=voxel_size,
-            ome_version=zarr_config.ome_version,
-    )
-
-    if nii_config.nii:
-        header = build_nifti_header(
-            zgroup=zgroup,
-            voxel_size_zyx=tuple(voxel_size),
-            unit="micrometer",
-            nii_config=nii_config,
+    # Write into `<out>.partial`; it is renamed to `out` once complete.
+    tmp = _start_staged_output(general_config.out, zarr_config.overwrite)
+    try:
+        zgroup = from_config(tmp, zarr_config)
+        writer = StreamingPyramidWriter(
+            zgroup, reader.shape, reader.dtype, zarr_config,
+            levels=zarr_config.levels, max_workers=workers,
+            slab_depth=slab_depth,
         )
-        zgroup.write_nifti_header(header)
+        with tqdm.tqdm(total=reader.shape[0], unit="frame") as pbar:
+            stream_volume(writer, reader.read_frames, pbar.update)
 
+        reader.capture.finish()
+        _write_prd_group(tmp, inp, reader, info_path, info)
+        if verify:
+            _verify_level0(reader, zgroup["0"])
+
+        voxel_size = list(map(float, reversed(voxel_size)))
+
+        logger.info("Write OME-Zarr multiscale metadata")
+        zgroup.write_ome_metadata(
+                axes=["z", "y", "x"],
+                space_scale=voxel_size,
+                ome_version=zarr_config.ome_version,
+        )
+
+        if nii_config.nii:
+            header = build_nifti_header(
+                zgroup=zgroup,
+                voxel_size_zyx=tuple(voxel_size),
+                unit="micrometer",
+                nii_config=nii_config,
+            )
+            zgroup.write_nifti_header(header)
+    except BaseException:  # includes Ctrl-C
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+
+    _finish_staged_output(tmp, general_config.out)
     logger.info("Conversion complete.")
+
+
+def _start_staged_output(out: str, overwrite: bool) -> str:
+    """Return `<out>.partial`, the folder to write into instead of `out`.
+
+    `_finish_staged_output` renames it to `out` once the conversion is
+    complete, so a failed or interrupted run never leaves a zarr at `out`
+    that looks complete but reads its missing shards as zeros.
+    """
+    out = os.path.normpath(out)
+    if os.path.exists(out) and not overwrite:
+        raise FileExistsError(f"{out} already exists; use --overwrite to replace it")
+    tmp = out + ".partial"
+    if os.path.exists(tmp):
+        logger.warning("Removing %s, left by an interrupted run", tmp)
+        shutil.rmtree(tmp)
+    return tmp
+
+
+def _finish_staged_output(tmp: str, out: str) -> None:
+    """Rename `tmp` to `out`; an existing `out` is only replaced now."""
+    out = os.path.normpath(out)
+    if not os.path.exists(out):
+        os.replace(tmp, out)
+        return
+    old = out + ".old"
+    shutil.rmtree(old, ignore_errors=True)
+    os.replace(out, old)
+    os.replace(tmp, out)
+    shutil.rmtree(old)
 
 
 # Microscope axes (as named in `<scan>_info.mat`) for each zarr axis. The
