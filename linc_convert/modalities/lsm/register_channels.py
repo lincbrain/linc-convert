@@ -153,6 +153,7 @@ def tissue_fractions(
     scan_layer: int,
     background_length: int,
     zy_threshold_multiplier: float,
+    camera_thresholds: Optional[Dict[int, float]] = None,
 ) -> Dict[int, float]:
     """Tissue-row fraction of every chunk: the lowest over ``channels``.
 
@@ -172,6 +173,8 @@ def tissue_fractions(
         Trailing x columns (full-resolution pixels) used for the noise floor.
     zy_threshold_multiplier : float
         Signal threshold multiplier.
+    camera_thresholds : dict of int to float, optional
+        Threshold multiplier of a camera, instead of ``zy_threshold_multiplier``.
 
     Returns
     -------
@@ -186,12 +189,12 @@ def tissue_fractions(
         chunks = _chunks_by_number(input_path, cam)
         layer = available_layer(next(iter(chunks.values())), scan_layer)
         bg_len, x_stride = _level_settings(background_length, layer)
+        mult = (camera_thresholds or {}).get(cam, zy_threshold_multiplier)
         for n, path in sorted(chunks.items()):
             tile = open_tile_array(path, layer, chunks=(128, 128, 128))
             frac = tissue_row_fraction(
-                crop_and_flip(tile, crop, flip, layer), bg_len,
-                zy_threshold_multiplier, x_stride,
-            )  # fmt: skip
+                crop_and_flip(tile, crop, flip, layer), bg_len, mult, x_stride
+            )
             fractions[n] = min(fractions.get(n, 1.0), frac)
             print(f"  chunk {n}, channel {channel}: {frac:.0%} of rows in tissue",
                   flush=True)  # fmt: skip
@@ -210,6 +213,7 @@ def _auto_chunks(
     background_length: int,
     zy_threshold_multiplier: float,
     report_path: str,
+    camera_thresholds: Optional[Dict[int, float]] = None,
 ) -> List[int]:
     """Pick the chunks with the most tissue in every channel (both cameras).
 
@@ -240,6 +244,8 @@ def _auto_chunks(
         Signal threshold multiplier.
     report_path : str
         YAML file that records the tissue fractions and the pick.
+    camera_thresholds : dict of int to float, optional
+        Threshold multiplier of a camera, instead of ``zy_threshold_multiplier``.
 
     Returns
     -------
@@ -248,7 +254,7 @@ def _auto_chunks(
     """
     fractions = tissue_fractions(
         input_path, params, slice_number, channels, scan_layer, background_length,
-        zy_threshold_multiplier,
+        zy_threshold_multiplier, camera_thresholds,
     )  # fmt: skip
     chosen = choose_reference_tiles(fractions, count, min_tissue, edge_margin)
     print(f"[auto chunks] chunks for channel registration: {chosen}")
@@ -330,6 +336,8 @@ def register_channels(
     auto_scan_layer: int = 3,
     background_length: int = 200,
     zy_threshold_multiplier: float = 1.1,
+    zy_threshold_cam1: Optional[float] = None,
+    zy_threshold_cam2: Optional[float] = None,
     layer: int = 0,
     model: str = "scale_rotation",
     max_rotation_deg: float = 3.0,
@@ -377,6 +385,9 @@ def register_channels(
         Trailing x columns (full-resolution pixels) used for the noise floor.
     zy_threshold_multiplier : float, default=1.1
         Tissue signal threshold multiplier.
+    zy_threshold_cam1, zy_threshold_cam2 : float, optional
+        Multiplier for one camera (dim channels need a lower one); default
+        ``zy_threshold_multiplier``.
     layer : int, default=0
         Pyramid level (0 = full resolution).
     model : str, default="scale_rotation"
@@ -437,6 +448,11 @@ def register_channels(
                 os.path.dirname(out.format(channel=channels[0])) or ".",
                 f"slice{int(slice_number):03d}_chunks.yaml",
             ),
+            {
+                cam: val
+                for cam, val in ((1, zy_threshold_cam1), (2, zy_threshold_cam2))
+                if val is not None
+            },
         )  # fmt: skip
 
     for channel in channels:
