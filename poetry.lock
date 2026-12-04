@@ -210,7 +210,7 @@ files = [
     {file = "cffi-2.1.1-cp315-cp315t-win_arm64.whl", hash = "sha256:d18e5ac0f2f03f4f518d3e23db0f0cad7faa1da8620e9c09461d443bbf6e6692"},
     {file = "cffi-2.1.1.tar.gz", hash = "sha256:dd31f52ea1086513bb9df30f8fcee9b8918323ae067a3d5b78bc826a000712be"},
 ]
-markers = {main = "extra == \"all\" or extra == \"wk\"", dev = "sys_platform == \"linux\" and platform_python_implementation != \"PyPy\""}
+markers = {main = "extra == \"wk\" or extra == \"all\"", dev = "sys_platform == \"linux\" and platform_python_implementation != \"PyPy\""}
 
 [package.dependencies]
 pycparser = {version = "*", markers = "implementation_name != \"PyPy\""}
@@ -926,7 +926,7 @@ description = "Distributed image processing"
 optional = true
 python-versions = ">=3.9"
 groups = ["main"]
-markers = "extra == \"all\" or extra == \"lsm\""
+markers = "extra == \"lsm\" or extra == \"all\""
 files = [
     {file = "dask_image-2026.5.0-py3-none-any.whl", hash = "sha256:acf86cd7f0f1e97804198d30b7cc931efd29f9dec86c65ec004b50405c3f5227"},
     {file = "dask_image-2026.5.0.tar.gz", hash = "sha256:ed6b462277e691b2c12b0890ba801a0f9a00cc1894b0aa71b195a7a1419b2b00"},
@@ -1012,7 +1012,7 @@ version = "0.8.1.post1"
 description = "Python package for configuring a python package"
 optional = false
 python-versions = ">=3.8"
-groups = ["main"]
+groups = ["main", "dev"]
 files = [
     {file = "donfig-0.8.1.post1-py3-none-any.whl", hash = "sha256:2a3175ce74a06109ff9307d90a230f81215cbac9a751f4d1c6194644b8204f9d"},
     {file = "donfig-0.8.1.post1.tar.gz", hash = "sha256:3bef3413a4c1c601b585e8d297256d0c1470ea012afa6e8461dc28bfb7c23f52"},
@@ -1166,7 +1166,7 @@ description = "Read and write JPEG 2000 files"
 optional = true
 python-versions = ">=3.11"
 groups = ["main"]
-markers = "extra == \"all\" or extra == \"df\""
+markers = "extra == \"df\" or extra == \"all\""
 files = [
     {file = "glymur-0.14.8-py3-none-any.whl", hash = "sha256:33a53445a66cc91174cabf087cc02d06395e99a14803d80defc6629fe0a48a57"},
     {file = "glymur-0.14.8.tar.gz", hash = "sha256:29ec048e319e8aadede1e30aa9c26dd5dda48769a26a48848fa844bb0b670d42"},
@@ -1183,7 +1183,7 @@ version = "1.8.0"
 description = "A python wrapper of the C library 'Google CRC32C'"
 optional = false
 python-versions = ">=3.9"
-groups = ["main"]
+groups = ["main", "dev"]
 files = [
     {file = "google_crc32c-1.8.0-cp310-cp310-macosx_12_0_arm64.whl", hash = "sha256:0470b8c3d73b5f4e3300165498e4cf25221c7eb37f1159e221d1825b6df8a7ff"},
     {file = "google_crc32c-1.8.0-cp310-cp310-macosx_12_0_x86_64.whl", hash = "sha256:119fcd90c57c89f30040b47c211acee231b25a45d225e3225294386f5d258288"},
@@ -1277,7 +1277,7 @@ files = [
     {file = "h5py-3.16.0-cp314-cp314t-win_arm64.whl", hash = "sha256:faca8fb4e4319c09d83337adc80b2ca7d5c5a343c2d6f1b6388f32cfecca13c1"},
     {file = "h5py-3.16.0.tar.gz", hash = "sha256:a0dbaad796840ccaa67a4c144a0d0c8080073c34c76d5a6941d6818678ef2738"},
 ]
-markers = {main = "extra == \"all\" or extra == \"psoct\""}
+markers = {main = "extra == \"psoct\" or extra == \"all\""}
 
 [package.dependencies]
 numpy = ">=1.21.2"
@@ -1832,7 +1832,7 @@ description = "Powerful and Pythonic XML processing library combining libxml2/li
 optional = true
 python-versions = ">=3.8"
 groups = ["main"]
-markers = "extra == \"all\" or extra == \"df\""
+markers = "extra == \"df\" or extra == \"all\""
 files = [
     {file = "lxml-6.1.2-cp310-cp310-macosx_10_9_universal2.whl", hash = "sha256:522387e05cd015a81d1dc621fb167fb42b8f629ccd2e8b39de583828f165aae6"},
     {file = "lxml-6.1.2-cp310-cp310-macosx_10_9_x86_64.whl", hash = "sha256:d86130d70a2557cdf825dffc56255f1f16b83a7bbeab677b4cd040c4c53d8c52"},
@@ -2232,7 +2232,7 @@ version = "0.22.0"
 description = "A fast serialization and validation library, with builtin support for JSON, MessagePack, YAML, and TOML."
 optional = false
 python-versions = ">=3.10"
-groups = ["main"]
+groups = ["main", "dev"]
 files = [
     {file = "msgspec-0.22.0-cp310-cp310-macosx_10_9_x86_64.whl", hash = "sha256:f3413e3647275f787b21b4dfb4836a59a1a5acf1018ab1d45843b1d7edf15c22"},
     {file = "msgspec-0.22.0-cp310-cp310-macosx_11_0_arm64.whl", hash = "sha256:38c5b9bd347bc9abbcee40752be3c5117854e891ea7a1881a56d4b3dec58c5e7"},
@@ -2526,7 +2526,7 @@ version = "0.16.5"
 description = "A Python package providing buffer compression and transformation codecs for use in data storage and communication applications."
 optional = false
 python-versions = ">=3.11"
-groups = ["main"]
+groups = ["main", "dev"]
 files = [
     {file = "numcodecs-0.16.5-cp311-cp311-macosx_10_13_x86_64.whl", hash = "sha256:78382dcea50622f2ef1e6e7a71dbe7f861d8fe376b27b7c297c26907304fef1e"},
     {file = "numcodecs-0.16.5-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:e2d04a19cb57a3c519b4127ac377cca6471aee1990d7c18f5b1e3a4fe1306689"},
@@ -2640,6 +2640,30 @@ files = [
     {file = "numpy-2.5.2-cp315-cp315t-win_arm64.whl", hash = "sha256:5f8e00be2ec6f45f4e8a41a527f68d44a7d96fee92a650e4d8b1326f77f61e6e"},
     {file = "numpy-2.5.2.tar.gz", hash = "sha256:d482d171c406ae88c5b19cad3b6a1c4c5209f886ab74bc44c2c865c23f52d860"},
 ]
+
+[[package]]
+name = "ome-zarr-models"
+version = "1.9.1"
+description = "A minimal Python package for reading OME-Zarr (meta)data "
+optional = false
+python-versions = ">=3.12"
+groups = ["dev"]
+files = [
+    {file = "ome_zarr_models-1.9.1-py3-none-any.whl", hash = "sha256:063fd9b9da6af154340070cf0378afecf2623f232bb0639e6ccd241bc1cf8d2e"},
+    {file = "ome_zarr_models-1.9.1.tar.gz", hash = "sha256:e98dab94dbc3eb047e9a820fc70bc397e3465c6aa43bf81e2a586981258d89dd"},
+]
+
+[package.dependencies]
+numpy = "*"
+pydantic = ">=2.11.5"
+pydantic-zarr = [
+    {version = ">=0.8.2,<0.11", markers = "python_version < \"3.14\""},
+    {version = ">=0.10.0,<0.11", markers = "python_version >= \"3.14\""},
+]
+zarr = ">=3.1.1"
+
+[package.extras]
+docs = ["fsspec[http] (==2026.6.0)", "griffe-fieldz (==0.5.0)", "matplotlib (==3.10.9)", "mkdocs (==1.6.1)", "mkdocs-jupyter (==0.26.3)", "mkdocs-material (==9.7.7)", "mkdocstrings-python (==2.0.3)", "rich (==15.0.0)"]
 
 [[package]]
 name = "packaging"
@@ -2915,7 +2939,7 @@ description = "Python Image Sequence"
 optional = true
 python-versions = ">=3.7"
 groups = ["main"]
-markers = "extra == \"all\" or extra == \"lsm\""
+markers = "extra == \"lsm\" or extra == \"all\""
 files = [
     {file = "pims-0.7.tar.gz", hash = "sha256:55907a4c301256086d2aa4e34a5361b9109f24e375c2071e1117b9491e82946b"},
 ]
@@ -3008,7 +3032,7 @@ files = [
     {file = "pycparser-3.0-py3-none-any.whl", hash = "sha256:b727414169a36b7d524c1c3e31839a521725078d7b2ff038656844266160a992"},
     {file = "pycparser-3.0.tar.gz", hash = "sha256:600f49d217304a5902ac3c37e1281c9fe94e4d0489de643a9504c5cdfdfc6b29"},
 ]
-markers = {main = "implementation_name != \"PyPy\" and (extra == \"wk\" or extra == \"all\")", dev = "sys_platform == \"linux\" and implementation_name != \"PyPy\" and platform_python_implementation != \"PyPy\""}
+markers = {main = "(extra == \"wk\" or extra == \"all\") and implementation_name != \"PyPy\"", dev = "sys_platform == \"linux\" and platform_python_implementation != \"PyPy\" and implementation_name != \"PyPy\""}
 
 [[package]]
 name = "pycryptodomex"
@@ -3216,6 +3240,29 @@ files = [
 
 [package.dependencies]
 typing-extensions = ">=4.14.1"
+
+[[package]]
+name = "pydantic-zarr"
+version = "0.10.0"
+description = "Pydantic models for the Zarr file format"
+optional = false
+python-versions = ">=3.12"
+groups = ["dev"]
+files = [
+    {file = "pydantic_zarr-0.10.0-py3-none-any.whl", hash = "sha256:d15769dab43346b070051fdf6e83509d7f55259dd00c6d12be2400935117e230"},
+    {file = "pydantic_zarr-0.10.0.tar.gz", hash = "sha256:996b5b4225fb05757e7fff831ee7a75c61f54514a4c2493c7b79635bade7b415"},
+]
+
+[package.dependencies]
+numpy = ">=2.0.0"
+packaging = ">=21.0"
+pydantic = ">2.0.0"
+
+[package.extras]
+docs = ["mkdocs-material", "mkdocstrings[python]", "pydantic (==2.12.*)", "pytest-examples", "towncrier", "zarr (>=3.1.0)"]
+test = ["coverage", "dask (==2025.11.0)", "pytest (<8.4)", "pytest-cov", "pytest-examples", "xarray (==2025.10.0)", "zarr (>=3.0.0)"]
+test-base = ["coverage", "dask (==2025.11.0)", "pytest (<8.4)", "pytest-cov", "pytest-examples", "xarray (==2025.10.0)"]
+zarr = ["zarr (>=3.0.0)"]
 
 [[package]]
 name = "pygments"
@@ -3924,7 +3971,7 @@ description = "A lazy-loading, fancy-sliceable iterable."
 optional = true
 python-versions = "*"
 groups = ["main"]
-markers = "extra == \"all\" or extra == \"lsm\""
+markers = "extra == \"lsm\" or extra == \"all\""
 files = [
     {file = "slicerator-1.1.0-py3-none-any.whl", hash = "sha256:167668d48c6d3a5ba0bd3d54b2688e81ee267dc20aef299e547d711e6f3c441a"},
     {file = "slicerator-1.1.0.tar.gz", hash = "sha256:44010a7f5cd87680c07213b5cabe81d1fb71252962943e5373ee7d14605d6046"},
@@ -4187,7 +4234,7 @@ description = ""
 optional = true
 python-versions = "*"
 groups = ["main"]
-markers = "extra == \"all\" or extra == \"wk\""
+markers = "extra == \"wk\" or extra == \"all\""
 files = [
     {file = "wkw-1.1.24-py3-none-macosx_10_9_universal2.whl", hash = "sha256:4967cc8d2564b1a3539fe755943b7c11ef69a4bd0ab3d67ac56a83513221e3ab"},
     {file = "wkw-1.1.24-py3-none-manylinux2014_x86_64.whl", hash = "sha256:aba4e708f055e21d67a4d983298b2c33c696742c255c40d4f15b08138de14ed7"},
@@ -4205,7 +4252,7 @@ version = "3.4.1"
 description = "An implementation of chunked, compressed, N-dimensional arrays for Python"
 optional = false
 python-versions = ">=3.12"
-groups = ["main"]
+groups = ["main", "dev"]
 files = [
     {file = "zarr-3.4.1-py3-none-any.whl", hash = "sha256:38b540578a119352bdce02a720d7bfd99846e77f0728c58b1bab3d1f547526a0"},
     {file = "zarr-3.4.1.tar.gz", hash = "sha256:b34bda11ceb199c81ee78ecd42cd02f46c7f67a6d8a1e9bc501cafd5a1795356"},
@@ -4238,4 +4285,4 @@ wk = ["wkw"]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.12"
-content-hash = "48144c833b31371120d1ab08aab0466a4fa0cbc4f5fc3f9565f4fdeb2b31e49c"
+content-hash = "05bfd7dc2f5c6f19b3030e077115d2ab1ee8c0525308655c23d1e798af121654"
