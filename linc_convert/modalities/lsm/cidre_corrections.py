@@ -255,13 +255,18 @@ def cidre_corrections_cmd(
             frames_per_tile,
             min_frame_signal,
         )
-        noise_map, scaler = fit_cidre(
-            frames,
-            dark=noise,
-            max_iterations=max_iterations,
-            dark_source=dark_source,
-            curvature_axes=axes,
-        )
+        try:
+            noise_map, scaler = fit_cidre(
+                frames,
+                dark=noise,
+                max_iterations=max_iterations,
+                dark_source=dark_source,
+                curvature_axes=axes,
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"camera {camera_id}, channel {ch}, tiles {tiles}: {exc}"
+            ) from exc
         tile0 = open_tile_array(paths[0], layer, chunks=(128, 128, 128))
         target = crop_and_flip(tile0, crops[ch], flip, layer).shape[:2]
         noise_map, scaler = upsample_maps(noise_map, scaler, target)

@@ -154,7 +154,15 @@ def fit_cidre(
     if noise.shape != flat.shape:
         noise = np.broadcast_to(noise, flat.shape)
     if not np.isfinite(flat).all() or (flat <= 0).any():
-        raise ValueError("CIDRE: the flat field has non-positive or non-finite values")
+        bad = ~np.isfinite(flat) | (flat <= 0)
+        fin = flat[np.isfinite(flat)]
+        rng = f"{fin.min():.4g}..{fin.max():.4g}" if fin.size else "none finite"
+        raise ValueError(
+            "CIDRE: the flat field has non-positive or non-finite values "
+            f"({bad.mean():.1%} of {flat.shape} pixels, finite range {rng}, "
+            f"{frames.shape[0]} frames, frame mean {frames.mean():.4g}, "
+            f"frame max {frames.max():.4g})"
+        )
     scaler = flat.mean() / flat
     return noise.astype(np.float32), scaler.astype(np.float32)
 
