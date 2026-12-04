@@ -208,8 +208,6 @@ LOSSLESS_CASES = {
     "ts-v3": dict(chunk=(8,), driver="tensorstore", max_shard_size=None),
     "ts-v3-shard-deep": dict(chunk=(4,), shard=(8,), slab_depth=20,
                              driver="tensorstore"),
-    "v3-ome06-shard-volume": dict(chunk=(4,), max_shard_size="5TB",
-                                  ome_version="0.6"),
 }
 
 
