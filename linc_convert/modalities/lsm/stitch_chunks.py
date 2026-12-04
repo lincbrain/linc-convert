@@ -22,7 +22,8 @@ For each channel of the camera and each chunk:
    shifted so x starts at 0) from the skew angle and raw voxel sizes in the
    metadata YAML, and optionally z as a function of y (``z += shear_z * y``, from
    register_chunks' ``dz`` when ``dz_as_shear_z`` is set). The chunk grows so
-   nothing is cut off.
+   nothing is cut off. Alternatively ``dz_as_offset`` shifts chunk ``i`` rigidly
+   by ``round(i * dz)`` in z (no shear).
 4. Join the overlap with the previous chunk: ``"step"`` (default) cuts at the
    midpoint of the overlap; ``"cosine"`` or ``"linear"`` blend it (times
    1/scaler confidence).
@@ -32,8 +33,9 @@ channel is registered to a reference channel in the same resample as the skew.
 
 Chunk positions come from the register_chunks YAML: chunk ``i`` starts at
 ``round(i * weighted_average.y_offset)`` (full-resolution pixels, in the
-stitching-cropped frame). All chunks start at z = 0. ``weighted_average.dz`` is
-ignored unless ``dz_as_shear_z`` is set (``shear_z = -dz / y_offset``).
+stitching-cropped frame). All chunks start at z = 0 unless ``dz_as_offset`` is set
+(chunk ``i`` at ``round(i * dz)``). ``weighted_average.dz`` is ignored unless
+``dz_as_shear_z`` (``shear_z = -dz / y_offset``) or ``dz_as_offset`` is set.
 
 Output: ``{general_config.out}/{channel}`` (OME-Zarr with a pyramid, written with
 ``space_scale=voxel_size``). The mosaic is written in bands, one band being one row
@@ -258,13 +260,16 @@ def _layout(
     channel: str,
     dz_as_shear_z: bool,
     layer: int = 0,
+    dz_as_offset: bool = False,
 ) -> Tuple[List[int], List[int], float]:
     """Y positions, z origins and z shear of the chunks of one channel.
 
-    Chunk ``i`` starts at ``round(i * y_offset)``, all z origins are 0, and
-    ``dz`` becomes ``shear_z = -dz / y_offset`` if ``dz_as_shear_z`` is set. The
-    registration YAML is in full-resolution pixels; on ``layer`` the positions
-    are divided by ``2 ** layer`` (``shear_z`` is a ratio and does not change).
+    Chunk ``i`` starts at ``round(i * y_offset)``. By default all z origins are
+    0; with ``dz_as_offset`` chunk ``i`` starts at z = ``round(i * dz)`` (the
+    chunks are rigidly shifted, not sheared), and with ``dz_as_shear_z`` ``dz``
+    becomes ``shear_z = -dz / y_offset``. The registration YAML is in
+    full-resolution pixels; on ``layer`` the positions are divided by
+    ``2 ** layer`` (``shear_z`` is a ratio and does not change).
 
     Parameters
     ----------
@@ -278,6 +283,8 @@ def _layout(
         Apply ``dz`` as a z shear.
     layer : int, default=0
         Pyramid level.
+    dz_as_offset : bool, default=False
+        Apply ``dz`` as a z offset between consecutive chunks.
 
     Returns
     -------
@@ -296,13 +303,20 @@ def _layout(
             f"channel {channel}: dz = {dz:.3f} px over y_offset "
             f"{y_offset:.2f} px -> shear_z = {shear_z:.6f}"
         )
-    elif abs(dz) > 0.5:
+    elif abs(dz) > 0.5 and not dz_as_offset:
         print(
             f"channel {channel}: NOTE dz = {dz:.2f} px is not applied "
-            "(dz_as_shear_z=False)"
+            "(dz_as_shear_z=False, dz_as_offset=False)"
         )
     scale = 2**layer
-    return [int(round(y / scale)) for y in positions_y], [0] * n, shear_z
+    positions_z = [0] * n
+    if dz_as_offset:
+        positions_z = [int(round(i * dz / scale)) for i in range(n)]
+        print(
+            f"channel {channel}: dz = {dz:.3f} px applied as a z offset of "
+            f"{dz / scale:.3f} px (layer {layer}) per chunk"
+        )
+    return [int(round(y / scale)) for y in positions_y], positions_z, shear_z
 
 
 def _parse_sigma_um(text: Union[str, float]) -> Tuple[float, float, float]:
@@ -907,6 +921,7 @@ def stitch_chunks(
     memory_gb: int = 128,
     all_chunks: bool = False,
     dz_as_shear_z: bool = False,
+    dz_as_offset: bool = False,
     restart: bool = False,
     parallel_bands: int = 2,
     x_tolerance: int = 64,
@@ -975,6 +990,11 @@ def stitch_chunks(
         step), with all chunk z offsets left at 0. A chunk's rows then move
         in z by ``dz`` over one chunk step, which removes the z drift measured
         between neighbouring chunks.
+    dz_as_offset : bool, default=False
+        If True, ``weighted_average.dz`` is applied as a rigid z offset between
+        consecutive chunks: chunk ``i`` starts at z = ``round(i * dz)`` and is
+        not sheared. The mosaic grows in z to hold the shifted chunks. Cannot
+        be combined with ``dz_as_shear_z``.
     restart : bool, default=False
         Ignore any checkpoints and rewrite every channel from scratch.
     projections : bool, default=True
@@ -1072,6 +1092,8 @@ def stitch_chunks(
         raise ValueError(
             f"projection_fraction must be in (0, 1], got {projection_fraction}"
         )
+    if dz_as_shear_z and dz_as_offset:
+        raise ValueError("use either dz_as_shear_z or dz_as_offset, not both")
     if blend_ramp not in RAMP_SHAPES:
         raise ValueError(f"blend_ramp must be one of {RAMP_SHAPES}, got {blend_ramp!r}")
 
@@ -1184,7 +1206,7 @@ def stitch_chunks(
         )
         tile_paths = _resolve_tile_paths(input_path, camera_id, coords, all_chunks)
         positions_y, positions_z, shear_z = _layout(
-            coords, tile_paths, channel, dz_as_shear_z, layer
+            coords, tile_paths, channel, dz_as_shear_z, layer, dz_as_offset
         )
         crop = split_crops[channel] if channel_registration else crops[channel]
         stitch_channel(
