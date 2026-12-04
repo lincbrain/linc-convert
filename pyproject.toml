@@ -66,6 +66,7 @@ scikit-image = "*"
 pooch = "*"
 dandi = "*"
 requests = "*"
+ome-zarr-models = "^1.9.1"  # validates OME-Zarr 0.6 output in tests
 
 [tool.poetry.group.docs]
 optional = true
