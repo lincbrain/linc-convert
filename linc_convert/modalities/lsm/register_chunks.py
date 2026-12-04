@@ -100,7 +100,7 @@ def load_chunk(
         params, camera_numb, slice_numb, channel, kind="splitCrop", include_z=True
     )
     flip = get_vertical_flip(params, camera_numb)
-    vol = crop_and_flip(arr, crop, flip, layer)
+    vol = crop_and_flip(arr, crop, flip, layer, path)
     print(
         f"  {Path(path).name}: splitCrop y {crop[2]}:{crop[3]} "
         f"(layer {layer}, array {arr.shape})"

@@ -129,7 +129,7 @@ def _auto_reference_tiles(
         tile = open_tile_array(path, layer, chunks=(128, 128, 128))
         fractions[number] = min(
             tissue_row_fraction(
-                crop_and_flip(tile, crops[ch], vertical_flip, layer),
+                crop_and_flip(tile, crops[ch], vertical_flip, layer, path),
                 bg_len,
                 zy_threshold_multiplier,
                 x_stride,
@@ -210,7 +210,7 @@ def _percentile_corrections(
         )
         tile = open_tile_array(path, layer, chunks=(128, 128, 128))
         for ch in channels:
-            vol = crop_and_flip(tile, crops[ch], vertical_flip, layer)
+            vol = crop_and_flip(tile, crops[ch], vertical_flip, layer, path)
             tile_stats = percentile_fit.sample_tile(
                 vol, background_length, zy_threshold_multiplier, settings
             )
@@ -508,7 +508,7 @@ def create_corrections(
         print(f"[calibration] tile {ref_index}: {os.path.basename(path)}")
         tile = open_tile_array(path, layer, chunks=(128, 128, 128))
         for ch in todo:
-            vol = crop_and_flip(tile, crops[ch], vertical_flip, layer)
+            vol = crop_and_flip(tile, crops[ch], vertical_flip, layer, path)
             noise_map, scaler_map = calibrate_tile(
                 vol,
                 bg_len,

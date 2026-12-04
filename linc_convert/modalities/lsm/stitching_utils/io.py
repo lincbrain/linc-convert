@@ -2,6 +2,7 @@
 
 import math
 import os
+from functools import lru_cache
 from glob import glob
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Sequence, Tuple, Union, cast
@@ -20,6 +21,8 @@ PathLike = Union[str, Path]
 
 STORED_AXES_ENV = "LINC_LSM_STORED_AXES"
 FLIP_Y_ENV = "LINC_LSM_FLIP_Y"
+BRIGHT_Z_ENV = "LINC_LSM_BRIGHT_Z"
+BRIGHT_Z_PROBE_LAYER = 3
 
 
 def flip_y_enabled() -> bool:
@@ -170,8 +173,74 @@ def level_range(rng: Sequence[int], size: int, layer: int) -> Tuple[int, int]:
     return max(lo, 0), min(hi, size)
 
 
+def bright_z_size() -> Optional[int]:
+    """Get the z window size set by ``LINC_LSM_BRIGHT_Z`` (None if unset or <= 0).
+
+    When set, every chunk is cropped in z to the window of this many full-resolution
+    planes (code z, after the axes are reordered) with the highest mean intensity.
+    """
+    text = os.environ.get(BRIGHT_Z_ENV, "").strip()
+    size = int(text) if text else 0
+    return size if size > 0 else None
+
+
+@lru_cache(maxsize=4096)
+def _bright_z_start(
+    path: str, z_lo: Optional[int], z_hi: Optional[int], size: int
+) -> int:
+    """Start (full-resolution z) of the brightest ``size`` planes within a range."""
+    group = zarr.open_group(path, mode="r")
+    probe = max(
+        lv for lv in range(BRIGHT_Z_PROBE_LAYER + 1) if str(lv) in group
+    )
+    arr = open_tile_array(path, probe, chunks=(128, 128, 128))
+    lo, hi = 0, arr.shape[0]
+    if z_lo is not None and z_hi is not None:
+        lo, hi = level_range((z_lo, z_hi), arr.shape[0], probe)
+    profile = np.asarray(arr[lo:hi].mean(axis=(1, 2)).compute(), dtype=np.float64)
+    width = max(1, size // 2**probe)
+    if width >= len(profile):
+        return int(lo) * 2**probe
+    sums = np.convolve(profile, np.ones(width), mode="valid")
+    return (int(lo) + int(np.argmax(sums))) * 2**probe
+
+
+def bright_z_crop(tile_path: PathLike, crop: Crop) -> Crop:
+    """Replace a crop's z range by the brightest window of the chunk.
+
+    Parameters
+    ----------
+    tile_path : str or pathlib.Path
+        Chunk ``.ome.zarr`` folder.
+    crop : tuple
+        ``(z_start, z_end, y_start, y_end)`` in full-resolution pixels; the window
+        is searched inside the z range (the whole depth if None).
+
+    Returns
+    -------
+    tuple
+        The crop with z set to ``(start, start + size)``, unchanged if
+        ``LINC_LSM_BRIGHT_Z`` is not set or the range is not larger than the size.
+    """
+    size = bright_z_size()
+    if size is None:
+        return crop
+    z0, z1, y0, y1 = crop
+    if z0 is not None and z1 is not None and int(z1) - int(z0) <= size:
+        return crop
+    start = _bright_z_start(
+        str(tile_path), None if z0 is None else int(z0),
+        None if z1 is None else int(z1), size,
+    )
+    return (start, start + size, y0, y1)
+
+
 def crop_and_flip(
-    tile: da.Array, crop: Crop, vertical_flip: bool, layer: int = 0
+    tile: da.Array,
+    crop: Crop,
+    vertical_flip: bool,
+    layer: int = 0,
+    tile_path: Optional[PathLike] = None,
 ) -> da.Array:
     """Crop a chunk to a channel's crop and flip z if needed.
 
@@ -186,12 +255,17 @@ def crop_and_flip(
         Flip the cropped volume along z if True.
     layer : int, default=0
         Pyramid level of ``tile``; the crop is scaled to it.
+    tile_path : str or pathlib.Path, optional
+        Chunk folder; with ``LINC_LSM_BRIGHT_Z`` set, the z crop becomes the
+        brightest window of that chunk (see ``bright_z_crop``).
 
     Returns
     -------
     dask.array.Array
         Lazy cropped (and possibly flipped) volume, shape (Z', Y', X).
     """
+    if tile_path is not None:
+        crop = bright_z_crop(tile_path, crop)
     z0, z1, y0, y1 = crop
     y_lo, y_hi = level_range((y0, y1), tile.shape[1], layer)
     vol = tile[:, y_lo:y_hi, :]

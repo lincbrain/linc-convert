@@ -97,7 +97,7 @@ def collect_frames(
     vols = []
     for path in tile_paths:
         tile = open_tile_array(path, layer, chunks=(128, 128, 128))
-        vols.append(crop_and_flip(tile, crop, flip, layer))
+        vols.append(crop_and_flip(tile, crop, flip, layer, path))
     noise = np.median(np.stack([compute_noise_map(v, bg) for v in vols]), axis=0)
     frames = []
     for path, vol in zip(tile_paths, vols):
@@ -268,7 +268,7 @@ def cidre_corrections_cmd(
                 f"camera {camera_id}, channel {ch}, tiles {tiles}: {exc}"
             ) from exc
         tile0 = open_tile_array(paths[0], layer, chunks=(128, 128, 128))
-        target = crop_and_flip(tile0, crops[ch], flip, layer).shape[:2]
+        target = crop_and_flip(tile0, crops[ch], flip, layer, paths[0]).shape[:2]
         noise_map, scaler = upsample_maps(noise_map, scaler, target)
         write_tiff(out["noise"], noise_map)
         write_tiff(out["scaler"], scaler)

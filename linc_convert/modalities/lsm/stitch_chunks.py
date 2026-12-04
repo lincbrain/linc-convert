@@ -92,8 +92,11 @@ from linc_convert.modalities.lsm.stitching_utils.corrections import (
     shear_volume,
     sheared_shape,
 )
+from linc_convert.modalities.lsm.register_chunks import chunk_number
 from linc_convert.modalities.lsm.stitching_utils.io import (
     atomic_write,
+    bright_z_crop,
+    bright_z_size,
     crop_and_flip,
     discover_tile_paths,
     level_range,
@@ -261,6 +264,7 @@ def _layout(
     dz_as_shear_z: bool,
     layer: int = 0,
     dz_as_offset: bool = False,
+    per_chunk: bool = False,
 ) -> Tuple[List[int], List[int], float]:
     """Y positions, z origins and z shear of the chunks of one channel.
 
@@ -285,6 +289,9 @@ def _layout(
         Pyramid level.
     dz_as_offset : bool, default=False
         Apply ``dz`` as a z offset between consecutive chunks.
+    per_chunk : bool, default=False
+        Use each chunk's own ``chunk_positions`` (from ``register_chunks_sift
+        --all_pairs``) instead of ``i * y_offset`` and ``i * dz``.
 
     Returns
     -------
@@ -295,6 +302,35 @@ def _layout(
     n = len(tile_paths)
     positions_y, dz = load_tile_positions(coords, n)
     shear_z = 0.0
+    if per_chunk:
+        if dz_as_shear_z:
+            raise ValueError("per_chunk_registration needs dz_as_offset, not shear")
+        with open(coords) as f:
+            listed = (yaml.safe_load(f) or {}).get("chunk_positions")
+        if not listed:
+            raise KeyError(
+                f"{coords} has no chunk_positions: run register_chunks_sift with "
+                "--all_pairs"
+            )
+        table = {int(e["chunk"]): e for e in listed}
+        numbers = [chunk_number(p) for p in tile_paths]
+        gone = [c for c in numbers if c not in table]
+        if gone:
+            raise ValueError(f"{coords} has no position for chunks {gone}")
+        y0, z0 = table[numbers[0]]["y"], table[numbers[0]]["dz"]
+        scale = 2**layer
+        positions_y = [int(round((table[c]["y"] - y0) / scale)) for c in numbers]
+        positions_z = (
+            [int(round((table[c]["dz"] - z0) / scale)) for c in numbers]
+            if dz_as_offset
+            else [0] * n
+        )
+        n_avg = sum(not table[c]["own"] for c in numbers[1:])
+        print(
+            f"channel {channel}: per-chunk positions ({n_avg} of {n - 1} steps from "
+            "the average)"
+        )
+        return positions_y, positions_z, shear_z
     if dz_as_shear_z:
         with open(coords) as f:
             y_offset = float(yaml.safe_load(f)["weighted_average"]["y_offset"])
@@ -684,7 +720,11 @@ def stitch_channel(
 
     def open_tile_exact(path: str) -> da.Array:
         return crop_and_flip(
-            open_tile_array(path, layer, block=DASK_BLOCK), crop, vertical_flip, layer
+            open_tile_array(path, layer, block=DASK_BLOCK),
+            crop,
+            vertical_flip,
+            layer,
+            path,
         )
 
     raw_shape = open_tile_exact(tile_paths[0]).shape
@@ -922,6 +962,7 @@ def stitch_chunks(
     all_chunks: bool = False,
     dz_as_shear_z: bool = False,
     dz_as_offset: bool = False,
+    per_chunk_registration: bool = False,
     restart: bool = False,
     parallel_bands: int = 2,
     x_tolerance: int = 64,
@@ -995,6 +1036,10 @@ def stitch_chunks(
         consecutive chunks: chunk ``i`` starts at z = ``round(i * dz)`` and is
         not sheared. The mosaic grows in z to hold the shifted chunks. Cannot
         be combined with ``dz_as_shear_z``.
+    per_chunk_registration : bool, default=False
+        Place every chunk by its own registration (``chunk_positions`` of the YAML
+        written by ``register_chunks_sift --all_pairs``) instead of ``i * y_offset``
+        and ``i * dz``. Use with ``dz_as_offset``.
     restart : bool, default=False
         Ignore any checkpoints and rewrite every channel from scratch.
     projections : bool, default=True
@@ -1142,7 +1187,13 @@ def stitch_chunks(
         ref_flip = get_vertical_flip(scan_parameters, reference_camera_id)
         ref_tiles = discover_tile_paths(input_path, reference_camera_id)
         ref_arr = open_tile_array(ref_tiles[0], layer)
-        ref_shape = crop_and_flip(ref_arr, ref_stitch, ref_flip, layer).shape
+        if bright_z_size() is not None:
+            # chunks are cropped to their brightest z window inside the split crop,
+            # so the stitching crop is that same window (no z offset between them)
+            ref_stitch = (ref_split[0], ref_split[1], ref_stitch[2], ref_stitch[3])
+        ref_shape = crop_and_flip(
+            ref_arr, ref_stitch, ref_flip, layer, ref_tiles[0]
+        ).shape
         ref_z = (
             level_range(ref_stitch[:2], ref_arr.shape[0], layer)
             if ref_stitch[0] is not None and ref_stitch[1] is not None
@@ -1206,9 +1257,24 @@ def stitch_chunks(
         )
         tile_paths = _resolve_tile_paths(input_path, camera_id, coords, all_chunks)
         positions_y, positions_z, shear_z = _layout(
-            coords, tile_paths, channel, dz_as_shear_z, layer, dz_as_offset
+            coords,
+            tile_paths,
+            channel,
+            dz_as_shear_z,
+            layer,
+            dz_as_offset,
+            per_chunk_registration,
         )
         crop = split_crops[channel] if channel_registration else crops[channel]
+        if bright_z_size() is not None:
+            # each chunk keeps only its brightest z window: put it back at its place
+            starts = [bright_z_crop(p, crop)[0] for p in tile_paths]
+            print(f"  brightest z window starts (full res): {starts}")
+            sign = -1 if flip else 1
+            positions_z = [
+                int(z) + sign * int(round(s / 2**layer))
+                for z, s in zip(positions_z, starts)
+            ]
         stitch_channel(
             tile_paths,
             channel,

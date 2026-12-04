@@ -112,7 +112,9 @@ def load_slabs(
     crop = get_crop(
         params, camera, slice_number, channel, kind="splitCrop", include_z=True
     )
-    vol = crop_and_flip(arr, crop, get_vertical_flip(params, camera), layer)
+    vol = crop_and_flip(
+        arr, crop, get_vertical_flip(params, camera), layer, path
+    )
     slabs = [vol[:, :, lo:hi].max(axis=2) for lo, hi in x_planes]
     return [np.asarray(s, dtype=np.float32) for s in dask.compute(*slabs)]
 
@@ -193,7 +195,7 @@ def tissue_fractions(
         for n, path in sorted(chunks.items()):
             tile = open_tile_array(path, layer, chunks=(128, 128, 128))
             frac = tissue_row_fraction(
-                crop_and_flip(tile, crop, flip, layer), bg_len, mult, x_stride
+                crop_and_flip(tile, crop, flip, layer, path), bg_len, mult, x_stride
             )
             fractions[n] = min(fractions.get(n, 1.0), frac)
             print(f"  chunk {n}, channel {channel}: {frac:.0%} of rows in tissue",

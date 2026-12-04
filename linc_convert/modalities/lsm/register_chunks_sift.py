@@ -254,6 +254,7 @@ def register_chunks_sift(
     overlap_factor: float = 1.2,
     chunk_numbers: Optional[list[int]] = None,
     n_pairs: int = 5,
+    all_pairs: bool = False,
     min_tissue_fraction: float = 0.85,
     edge_margin: int = 3,
     auto_scan_layer: int = 3,
@@ -295,6 +296,11 @@ def register_chunks_sift(
     chunk_numbers : list of int, optional
         First chunk of each pair (k is registered with k + 1). If not given, the
         ``n_pairs`` pairs with the most tissue are used.
+    all_pairs : bool, default=False
+        Register every consecutive pair of chunks (no tissue selection) and write
+        ``chunk_positions``, each chunk's own position, for
+        ``stitch_chunks --per_chunk_registration``. A pair that fails, or whose held-out
+        score is worse than the nominal one, gets the weighted average instead.
     n_pairs : int, default=5
         Pairs picked automatically (spread over the tissue-rich middle).
     min_tissue_fraction : float, default=0.85
@@ -368,6 +374,8 @@ def register_chunks_sift(
         )
         if chunk_numbers:
             firsts = sorted(chunk_numbers)
+        elif all_pairs:
+            firsts = sorted(k for k in chunks if k + 1 in chunks)
         else:
             print(f"=== camera {cam}: scanning chunks for tissue ===")
             fractions = tissue_fractions(
@@ -398,6 +406,52 @@ def register_chunks_sift(
                 slab_thickness, z_trim_start, z_trim_end, epsilon, iterations,
                 min_inliers, dz_sign, Path(out.format(channel=channel)), f,
             )  # fmt: skip
+
+
+def _chunk_positions(
+    pairs: list[dict[str, Any]],
+    firsts: List[int],
+    y_mean: float,
+    dz_mean: float,
+    dz_sign: int,
+) -> list[dict[str, Any]]:
+    """Cumulative (y, dz) of every chunk from its own pair, else the average.
+
+    Parameters
+    ----------
+    pairs : list of dict
+        Pair results (``status``, ``y_offset``, ``dz``, scores).
+    firsts : list of int
+        First chunk of each consecutive pair.
+    y_mean, dz_mean : float
+        Weighted averages (``dz_mean`` as written), used for pairs not trusted.
+    dz_sign : int
+        Sign applied to ``dz`` when it is written.
+
+    Returns
+    -------
+    list of dict
+        ``{"chunk", "y", "dz", "own"}`` for chunks ``firsts[0]`` to
+        ``firsts[-1] + 1``; ``own`` is False where the average was used.
+    """
+    by_first = {p["chunk_a"]: p for p in pairs}
+    y, z = 0.0, 0.0
+    out = [{"chunk": int(firsts[0]), "y": 0.0, "dz": 0.0, "own": True}]
+    for k in firsts:
+        p = by_first[k]
+        own = (
+            p["status"] == "OK"
+            and p["y_offset"] > 0
+            and p["heldout_ncc"] >= p["nominal_ncc"]
+        )
+        y += p["y_offset"] if own else y_mean
+        z += dz_sign * p["dz"] if own else dz_mean
+        out.append({"chunk": int(k + 1), "y": float(y), "dz": float(z), "own": own})
+    n_avg = sum(not e["own"] for e in out[1:])
+    print(
+        f"  per-chunk positions: {len(out) - 1 - n_avg} own, {n_avg} from the average"
+    )
+    return out
 
 
 def _register_channel(
@@ -508,6 +562,9 @@ def _register_channel(
         f"{y_mean:.3f}, dz {dz_mean:.3f} (written {dz_sign * dz_mean:.3f}), "
         f"mean held-out ncc {quality:.4f}"
     )
+    positions = None
+    if len(firsts) > 1 and list(firsts) == list(range(firsts[0], firsts[-1] + 1)):
+        positions = _chunk_positions(pairs, firsts, y_mean, dz_sign * dz_mean, dz_sign)
     write_yaml(
         target,
         {
@@ -523,6 +580,7 @@ def _register_channel(
                 "y_offset": float(y_mean),
                 "mean_quality": quality,
             },
+            **({"chunk_positions": positions} if positions else {}),
             "pairs": [
                 {
                     "chunk_a": p["chunk_a"],
