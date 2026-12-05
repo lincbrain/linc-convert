@@ -136,7 +136,7 @@ def sift_pair(
     try:
         _, t, info = sift_register(
             [w[0] for w in wins], [w[1] for w in wins], "translation", epsilon,
-            iterations, min_inliers, 3.0, bounds,
+            iterations, min_inliers, 3.0, translation_bounds=bounds,
         )  # fmt: skip
     except RegistrationFailed as err:
         return None, {"orientation": orientation, "matches": 0, "inliers": 0,
@@ -513,28 +513,40 @@ def _static_pattern(
     Returns
     -------
     patterns : list of numpy.ndarray
-        One z-y pattern per slab, over the sensor z range of the picked chunks.
+        One z-y pattern per slab, over the sensor z range of all chunks.
     z_min : int
         Sensor z (at ``layer``) of the first row of the patterns.
     """
     numbers = sorted(chunks)
+    # the first and last chunk are often short or partly empty: spread over the rest
+    inner = numbers[1:-1] if len(numbers) > 4 else numbers
     picks = sorted(
-        {
-            numbers[i]
-            for i in np.linspace(0, len(numbers) - 1, count).round().astype(int)
-        }
+        {inner[i] for i in np.linspace(0, len(inner) - 1, count).round().astype(int)}
     )
+    starts = {
+        n: _z_start(chunks[n], cam, channel, slice_number, params, layer)
+        for n in numbers
+    }
+    print(f"  z window starts (layer {layer}): {starts}", flush=True)
     loaded = []
     for n in picks:
-        slabs = load_slabs(
-            chunks[n], cam, channel, slice_number, params, layer, x_planes
-        )
-        loaded.append(
-            (_z_start(chunks[n], cam, channel, slice_number, params, layer), slabs)
+        print(f"  fixed pattern: reading chunk {n}", flush=True)
+        try:
+            slabs = load_slabs(
+                chunks[n], cam, channel, slice_number, params, layer, x_planes
+            )
+        except ValueError as err:  # e.g. a short end chunk without the later slabs
+            print(f"  fixed pattern: chunk {n} skipped ({err})", flush=True)
+            continue
+        loaded.append((starts[n], slabs))
+    if len(loaded) < 3:
+        raise RuntimeError(
+            f"fixed pattern: only {len(loaded)} chunk(s) could be read; need 3"
         )
     height = loaded[0][1][0].shape[0]
-    z_min = min(z for z, _ in loaded)
-    z_max = max(z for z, _ in loaded) + height
+    # every chunk of the slice must fit in the pattern, not only the picked ones
+    z_min = min(starts.values())
+    z_max = max(starts.values()) + height
     patterns = []
     for i in range(len(x_planes)):
         stack = np.full(
