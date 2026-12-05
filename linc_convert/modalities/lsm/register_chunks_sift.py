@@ -272,6 +272,7 @@ def register_chunks_sift(
     iterations: int = 5000,
     min_inliers: int = 10,
     dz_sign: int = 1,
+    debug_dir: Optional[str] = None,
     force: bool = False,
 ) -> None:
     """Register consecutive chunks of every channel with SIFT; one YAML per channel.
@@ -336,6 +337,9 @@ def register_chunks_sift(
         Fewest inliers accepted for a pair.
     dz_sign : {1, -1}, default=1
         Sign ``dz`` is written with.
+    debug_dir : str, optional
+        Folder to write the overlap windows of failed pairs to (PNG, the first slab,
+        both orientations), to look at what is being matched.
     force : bool, default=False
         Recompute files that already exist.
 
@@ -405,6 +409,7 @@ def register_chunks_sift(
                 overlap_factor, layer, orientation, x_min, x_max, n_slabs,
                 slab_thickness, z_trim_start, z_trim_end, epsilon, iterations,
                 min_inliers, dz_sign, Path(out.format(channel=channel)), f,
+                None if debug_dir is None else Path(debug_dir),
             )  # fmt: skip
 
 
@@ -454,6 +459,27 @@ def _chunk_positions(
     return out
 
 
+def _dump_windows(
+    folder: Path, channel: str, k: int, a: np.ndarray, b: np.ndarray, width: int
+) -> None:
+    """Write both orientations' overlap windows of one slab as a PNG (a | b)."""
+    from skimage.io import imsave
+
+    def img(x: np.ndarray) -> np.ndarray:
+        lo, hi = np.percentile(x, [0.5, 99.8])
+        return (255 * np.clip((x - lo) / max(hi - lo, 1e-6), 0, 1)).astype(np.uint8)
+
+    folder.mkdir(parents=True, exist_ok=True)
+    for ori in ("fwd", "rev"):
+        wa, wb, _ = overlap_windows(a, b, width, ori)
+        gap = np.full((wa.shape[0], 8), 255, np.uint8)
+        imsave(
+            folder / f"{channel}_pair{k:03d}_{ori}.png",
+            np.hstack([img(wa), gap, img(wb)]),
+            check_contrast=False,
+        )
+
+
 def _register_channel(
     channel: str,
     cam: int,
@@ -477,6 +503,7 @@ def _register_channel(
     dz_sign: int,
     target: Path,
     f: int,
+    debug_dir: Optional[Path] = None,
 ) -> None:
     """Register the chunk pairs of one channel and write its YAML (see the command)."""
     print(f"=== channel {channel} (camera {cam}) ===")
@@ -504,13 +531,22 @@ def _register_channel(
         a_all, b_all = region(k), region(k + 1)
         height = a_all[0].shape[1]
         width = min(height, int(round(overlap * overlap_factor / f)))
+        if k == firsts[0]:
+            print(
+                f"  chunk size (z, y) {a_all[0].shape} at layer {layer}; window "
+                f"{width} rows; nominal y_offset {height - overlap / f:.0f} "
+                f"(= height - overlap {overlap / f:.0f})",
+                flush=True,
+            )
         a_fit, b_fit = a_all[0::2], b_all[0::2]
         a_ev, b_ev = a_all[1::2], b_all[1::2]
         best: tuple[Optional[np.ndarray], dict[str, Any]] = (None, {})
+        tried: list[str] = []
         for ori in ("fwd", "rev") if orientation == "auto" else (orientation,):
             t, info = sift_pair(
                 a_fit, b_fit, width, ori, epsilon, iterations, min_inliers
             )
+            tried.append(f"{ori}: {info.get('reason', 'ok')}")
             if t is not None and (
                 best[0] is None or info["inliers"] > best[1]["inliers"]
             ):
@@ -540,7 +576,9 @@ def _register_channel(
                 flush=True,
             )
         else:
-            print(f"  {k:3d} -> {k + 1:3d} FAILED: {info.get('reason', info)}")
+            print(f"  {k:3d} -> {k + 1:3d} FAILED: {'; '.join(tried)}")
+            if debug_dir is not None:
+                _dump_windows(debug_dir, channel, k, a_fit[0], b_fit[0], width)
         pairs.append(entry)
 
     ok = [p for p in pairs if p["status"] == "OK"]
