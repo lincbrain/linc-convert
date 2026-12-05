@@ -46,9 +46,11 @@ from linc_convert.modalities.lsm.register_channels import (
     tissue_fractions,
 )
 from linc_convert.modalities.lsm.stitching_utils.io import (
+    bright_z_crop,
     open_tile_array,
     write_yaml,
 )
+from linc_convert.modalities.lsm.stitching_utils.scan_metadata import get_crop
 from linc_convert.modalities.lsm.stitching_utils.sift_registration import (
     RegistrationFailed,
     dog_image,
@@ -97,6 +99,7 @@ def sift_pair(
     epsilon: float,
     iterations: int,
     min_inliers: int,
+    y_bounds: Optional[tuple[float, float]] = None,
 ) -> tuple[Optional[np.ndarray], dict[str, Any]]:
     """Find the translation ``t`` with ``p_A = p_B + t`` (z, y) from SIFT matches.
 
@@ -114,6 +117,9 @@ def sift_pair(
         RANSAC iterations.
     min_inliers : int
         Fewest inliers accepted.
+    y_bounds : tuple of float, optional
+        Allowed range of the chunk's y offset (the returned ``t[1]``); matches that
+        imply another offset are dropped.
 
     Returns
     -------
@@ -124,10 +130,13 @@ def sift_pair(
     """
     wins = [overlap_windows(a, b, width, orientation) for a, b in zip(a_slabs, b_slabs)]
     shift = wins[0][2]
+    bounds = None
+    if y_bounds is not None:
+        bounds = ((-np.inf, y_bounds[0] - shift), (np.inf, y_bounds[1] - shift))
     try:
         _, t, info = sift_register(
             [w[0] for w in wins], [w[1] for w in wins], "translation", epsilon,
-            iterations, min_inliers, 3.0,
+            iterations, min_inliers, 3.0, bounds,
         )  # fmt: skip
     except RegistrationFailed as err:
         return None, {"orientation": orientation, "matches": 0, "inliers": 0,
@@ -272,6 +281,8 @@ def register_chunks_sift(
     iterations: int = 5000,
     min_inliers: int = 10,
     dz_sign: int = 1,
+    y_tolerance: float = 1.0,
+    remove_static: int = 0,
     debug_dir: Optional[str] = None,
     force: bool = False,
 ) -> None:
@@ -337,6 +348,19 @@ def register_chunks_sift(
         Fewest inliers accepted for a pair.
     dz_sign : {1, -1}, default=1
         Sign ``dz`` is written with.
+    y_tolerance : float, default=1.0
+        Allowed deviation of a chunk's y offset from the nominal one (chunk height
+        minus the overlap estimate), as a fraction of the overlap estimate; so the
+        true overlap may be 0 to 2 x the estimate. Matches outside are dropped, which
+        keeps static structure (the same pixel in every chunk) from winning. A
+        negative orientation (``rev``) is allowed the mirrored range. 0 or less turns
+        it off.
+    remove_static : int, default=0
+        If > 0, a fixed pattern is estimated as the median (per pixel of the sensor,
+        after undoing the brightest-z window offsets) of the slabs of this many chunks
+        spread over the slice, and subtracted from every slab before SIFT. Use it when
+        SIFT locks on structure that sits at the same pixel in every chunk (the y
+        offset comes out near 0).
     debug_dir : str, optional
         Folder to write the overlap windows of failed pairs to (PNG, the first slab,
         both orientations), to look at what is being matched.
@@ -409,7 +433,8 @@ def register_chunks_sift(
                 overlap_factor, layer, orientation, x_min, x_max, n_slabs,
                 slab_thickness, z_trim_start, z_trim_end, epsilon, iterations,
                 min_inliers, dz_sign, Path(out.format(channel=channel)), f,
-                None if debug_dir is None else Path(debug_dir),
+                None if debug_dir is None else Path(debug_dir), y_tolerance,
+                remove_static,
             )  # fmt: skip
 
 
@@ -459,6 +484,71 @@ def _chunk_positions(
     return out
 
 
+def _z_start(
+    path: str, cam: int, channel: str, slice_number: int, params: dict, layer: int
+) -> int:
+    """Sensor z (at ``layer``) of the first plane of a chunk's (windowed) z crop."""
+    crop = get_crop(
+        params, cam, slice_number, channel, kind="splitCrop", include_z=True
+    )
+    z0 = bright_z_crop(path, crop)[0]
+    return 0 if z0 is None else int(z0) // 2**layer
+
+
+def _static_pattern(
+    channel: str,
+    cam: int,
+    chunks: dict[int, str],
+    params: dict,
+    slice_number: int,
+    layer: int,
+    x_planes: list[tuple[int, int]],
+    count: int,
+) -> tuple[list[np.ndarray], int]:
+    """Median of the slabs of ``count`` chunks spread over the slice, per sensor pixel.
+
+    Chunks differ in tissue and share the pattern that sits at the same sensor pixel
+    (their z windows are put back at their sensor position first).
+
+    Returns
+    -------
+    patterns : list of numpy.ndarray
+        One z-y pattern per slab, over the sensor z range of the picked chunks.
+    z_min : int
+        Sensor z (at ``layer``) of the first row of the patterns.
+    """
+    numbers = sorted(chunks)
+    picks = sorted(
+        {
+            numbers[i]
+            for i in np.linspace(0, len(numbers) - 1, count).round().astype(int)
+        }
+    )
+    loaded = []
+    for n in picks:
+        slabs = load_slabs(
+            chunks[n], cam, channel, slice_number, params, layer, x_planes
+        )
+        loaded.append(
+            (_z_start(chunks[n], cam, channel, slice_number, params, layer), slabs)
+        )
+    height = loaded[0][1][0].shape[0]
+    z_min = min(z for z, _ in loaded)
+    z_max = max(z for z, _ in loaded) + height
+    patterns = []
+    for i in range(len(x_planes)):
+        stack = np.full(
+            (len(loaded), z_max - z_min, loaded[0][1][i].shape[1]), np.nan, np.float32
+        )
+        for j, (z, slabs) in enumerate(loaded):
+            stack[j, z - z_min : z - z_min + height] = slabs[i]
+        with np.errstate(all="ignore"):
+            med = np.nanmedian(stack, axis=0)
+        patterns.append(np.nan_to_num(med).astype(np.float32))
+    print(f"  fixed pattern: median of chunks {picks} (sensor z from {z_min})")
+    return patterns, z_min
+
+
 def _dump_windows(
     folder: Path, channel: str, k: int, a: np.ndarray, b: np.ndarray, width: int
 ) -> None:
@@ -504,18 +594,31 @@ def _register_channel(
     target: Path,
     f: int,
     debug_dir: Optional[Path] = None,
+    y_tolerance: float = 0.0,
+    remove_static: int = 0,
 ) -> None:
     """Register the chunk pairs of one channel and write its YAML (see the command)."""
     print(f"=== channel {channel} (camera {cam}) ===")
     nx = open_tile_array(chunks[firsts[0]], layer).shape[2]
     x_planes = slab_x_planes(nx, layer, x_min, x_max, n_slabs, slab_thickness)
     cache: dict[int, list[np.ndarray]] = {}
+    static = None
+    if remove_static > 0:
+        static = _static_pattern(
+            channel, cam, chunks, params, slice_number, layer, x_planes, remove_static
+        )
 
     def region(n: int) -> list[np.ndarray]:
         if n not in cache:
             slabs = load_slabs(
                 chunks[n], cam, channel, slice_number, params, layer, x_planes
             )
+            if static is not None:
+                z_start = _z_start(chunks[n], cam, channel, slice_number, params, layer)
+                slabs = [
+                    np.maximum(sl - st[z_start - static[1] :][: sl.shape[0]], 0)
+                    for sl, st in zip(slabs, static[0])
+                ]
             shape = slabs[0].shape
             z0, z1, y0, y1 = _region(
                 params, slice_number, [channel], shape, layer, z_trim_start,
@@ -543,8 +646,13 @@ def _register_channel(
         best: tuple[Optional[np.ndarray], dict[str, Any]] = (None, {})
         tried: list[str] = []
         for ori in ("fwd", "rev") if orientation == "auto" else (orientation,):
+            y_bounds = None
+            if y_tolerance > 0:
+                nominal_y = (height - overlap / f) * (1 if ori == "fwd" else -1)
+                tol = y_tolerance * overlap / f
+                y_bounds = (nominal_y - tol, nominal_y + tol)
             t, info = sift_pair(
-                a_fit, b_fit, width, ori, epsilon, iterations, min_inliers
+                a_fit, b_fit, width, ori, epsilon, iterations, min_inliers, y_bounds
             )
             tried.append(f"{ori}: {info.get('reason', 'ok')}")
             if t is not None and (

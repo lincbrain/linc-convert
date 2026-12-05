@@ -240,6 +240,7 @@ def sift_register(
     iterations: int = 10000,
     min_inliers: int = 10,
     max_rotation_deg: float = 3.0,
+    translation_bounds: Optional[Tuple[Sequence[float], Sequence[float]]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
     """Find ``p_ref = A p_mov + t`` from SIFT matches pooled over all slabs.
 
@@ -261,6 +262,11 @@ def sift_register(
         Fewest inliers accepted.
     max_rotation_deg : float, default=3.0
         Largest rotation accepted.
+    translation_bounds : tuple of (lower, upper), optional
+        Each a (z, y) pair. Matches whose displacement ``p_ref - p_mov`` lies outside
+        these bounds are dropped before RANSAC (it keeps static structure that sits at
+        the same pixel in every chunk, e.g. fixed camera / illumination patterns, from
+        winning).
 
     Returns
     -------
@@ -274,7 +280,11 @@ def sift_register(
     RegistrationFailed
         If there are no matches or no RANSAC consensus.
     """
-    from skimage.feature import SIFT, match_descriptors
+    # skimage loads its submodules lazily, which pylint cannot follow
+    from skimage.feature import (  # pylint: disable=no-name-in-module
+        SIFT,
+        match_descriptors,
+    )
 
     src: List[np.ndarray] = []
     dst: List[np.ndarray] = []
@@ -294,6 +304,17 @@ def sift_register(
     if not src:
         raise RegistrationFailed("no SIFT matches")
     src_pts, dst_pts = np.concatenate(src), np.concatenate(dst)
+    n_all = len(src_pts)
+    if translation_bounds is not None:
+        disp = dst_pts - src_pts
+        lo, hi = (np.asarray(b, dtype=float) for b in translation_bounds)
+        keep = np.all((disp >= lo) & (disp <= hi), axis=1)
+        src_pts, dst_pts = src_pts[keep], dst_pts[keep]
+        if len(src_pts) < min_inliers:
+            raise RegistrationFailed(
+                f"only {len(src_pts)} of {n_all} SIFT matches lie in the allowed "
+                "shift range"
+            )
     found = ransac(
         model,
         src_pts,
@@ -307,6 +328,7 @@ def sift_register(
     if found is None:
         raise RegistrationFailed(
             f"RANSAC found no consensus among {len(src_pts)} SIFT matches"
+            + (f" ({n_all} before the shift range)" if len(src_pts) != n_all else "")
         )
     matrix, t, inl = found
     res = np.linalg.norm(apply(matrix, t, src_pts[inl]) - dst_pts[inl], axis=1)
