@@ -283,6 +283,7 @@ def register_chunks_sift(
     dz_sign: int = 1,
     y_tolerance: float = 1.0,
     remove_static: int = 0,
+    y_extent: str = "stitchingCrop",
     debug_dir: Optional[str] = None,
     force: bool = False,
 ) -> None:
@@ -355,6 +356,11 @@ def register_chunks_sift(
         keeps static structure (the same pixel in every chunk) from winning. A
         negative orientation (``rev``) is allowed the mirrored range. 0 or less turns
         it off.
+    y_extent : str, default="stitchingCrop"
+        Lateral (y) range registered: the ``stitchingCrop`` (what ends up in the stitch)
+        or the whole ``splitCrop`` width. The chunks overlap by their width minus the
+        strip step, so the wider ``splitCrop`` has more overlap to match; the overlap
+        estimates must be given for the range used.
     remove_static : int, default=0
         If > 0, a fixed pattern is estimated as the median (per pixel of the sensor,
         after undoing the brightest-z window offsets) of the slabs of this many chunks
@@ -434,7 +440,7 @@ def register_chunks_sift(
                 slab_thickness, z_trim_start, z_trim_end, epsilon, iterations,
                 min_inliers, dz_sign, Path(out.format(channel=channel)), f,
                 None if debug_dir is None else Path(debug_dir), y_tolerance,
-                remove_static,
+                remove_static, y_extent,
             )  # fmt: skip
 
 
@@ -608,6 +614,7 @@ def _register_channel(
     debug_dir: Optional[Path] = None,
     y_tolerance: float = 0.0,
     remove_static: int = 0,
+    y_extent: str = "stitchingCrop",
 ) -> None:
     """Register the chunk pairs of one channel and write its YAML (see the command)."""
     print(f"=== channel {channel} (camera {cam}) ===")
@@ -636,6 +643,8 @@ def _register_channel(
                 params, slice_number, [channel], shape, layer, z_trim_start,
                 z_trim_end,
             )  # fmt: skip
+            if y_extent == "splitCrop":
+                y0, y1 = 0, shape[1]
             cache[n] = [s[z0:z1, y0:y1] for s in slabs]
         return cache[n]
 
