@@ -137,6 +137,7 @@ def cidre_corrections_cmd(
     max_iterations: Optional[int] = None,
     dark_source: str = "estimate",
     curvature_axes: Optional[List[int]] = None,
+    max_scaler: Optional[float] = None,
     only_channel: Optional[str] = None,
     force: bool = False,
 ) -> None:
@@ -185,6 +186,10 @@ def cidre_corrections_cmd(
     curvature_axes : list of int, optional
         Axes of the (z, y) frames in the smoothness penalty. Default ``[0]`` (z
         only: no penalty across y); ``[0, 1]`` is the usual Laplacian.
+    max_scaler : float, optional
+        Cap of the scaler (gain) map, applied after the maps are resized; the
+        edges, where CIDRE's gain can reach 10 or more, are then amplified less.
+        Default: no cap.
     only_channel : str, optional
         Only this channel of the camera.
     force : bool, default=False
@@ -270,6 +275,8 @@ def cidre_corrections_cmd(
         tile0 = open_tile_array(paths[0], layer, chunks=(128, 128, 128))
         target = crop_and_flip(tile0, crops[ch], flip, layer, paths[0]).shape[:2]
         noise_map, scaler = upsample_maps(noise_map, scaler, target)
+        if max_scaler is not None:
+            scaler = np.minimum(scaler, np.float32(max_scaler))
         write_tiff(out["noise"], noise_map)
         write_tiff(out["scaler"], scaler)
         print(
