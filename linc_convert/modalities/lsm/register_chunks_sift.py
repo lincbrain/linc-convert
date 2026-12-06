@@ -35,6 +35,7 @@ import cyclopts
 import numpy as np
 import yaml
 from scipy import ndimage as ndi
+from skimage.feature import match_template  # pylint: disable=no-name-in-module
 
 from linc_convert.modalities.lsm.cli import lsm
 from linc_convert.modalities.lsm.register_channels import (
@@ -143,6 +144,109 @@ def sift_pair(
                       "reason": str(err)}  # fmt: skip
     t = np.asarray(t, dtype=float) + np.array([0.0, shift])
     return t, {"orientation": orientation, **info}
+
+
+def _prep_ncc(img: np.ndarray) -> np.ndarray:
+    """Log, difference-of-Gaussians high-pass (sigma 8) and unit variance."""
+    a = np.log1p(np.maximum(img, 0).astype(np.float32))
+    a = a - ndi.gaussian_filter(a, 8)
+    return ndi.gaussian_filter(a, 1.0) / (a.std() + 1e-6)
+
+
+def ncc_pair(
+    a_slabs: list[np.ndarray],
+    b_slabs: list[np.ndarray],
+    width: int,
+    orientation: str,
+    template: int,
+    dz_max: int,
+    y_bounds: Optional[tuple[float, float]] = None,
+) -> tuple[Optional[np.ndarray], dict[str, Any]]:
+    """Find the translation ``t`` with ``p_A = p_B + t`` (z, y) by cross-correlation.
+
+    A strip of chunk k + 1 (``template`` columns at its start for ``fwd``, at its end
+    for ``rev``) is slid over the window of chunk k with a normalised
+    cross-correlation of high-passed images. The correlation maps of all slabs are
+    averaged, the best peak inside ``y_bounds`` is taken (with a parabola for the
+    sub-pixel position) and accepted if most slabs peak at the same place and it
+    clearly beats the next best peak.
+
+    Parameters
+    ----------
+    a_slabs, b_slabs : list of numpy.ndarray
+        z-y slabs of chunk k and k + 1.
+    width : int
+        Overlap window width in y.
+    orientation : {"fwd", "rev"}
+        See ``overlap_windows``.
+    template : int
+        Template width in y (pixels of the slabs); at most ``width``.
+    dz_max : int
+        Largest |dz| searched (pixels of the slabs).
+    y_bounds : tuple of float, optional
+        Allowed range of the chunk's y offset (the returned ``t[1]``).
+
+    Returns
+    -------
+    t : numpy.ndarray or None
+        ``(dz, dy)`` in pixels of the slabs; None if there is no clear peak.
+    info : dict
+        ``orientation``, ``matches`` (slabs), ``inliers`` (slabs that peak at the
+        same place), ``rms_px`` (their spread in y), ``ncc`` (peak of the mean map).
+    """
+    fail = {"orientation": orientation, "matches": 0, "inliers": 0}
+    nz = a_slabs[0].shape[0]
+    dzm = int(max(1, min(dz_max, (nz - 24) // 2)))
+    tw = int(max(8, min(template, width)))
+    maps, shift, tcol = [], 0.0, 0
+    for a, b in zip(a_slabs, b_slabs):
+        wa, wb, shift = overlap_windows(_prep_ncc(a), _prep_ncc(b), width, orientation)
+        tcol = 0 if orientation == "fwd" else width - tw
+        maps.append(match_template(wa, wb[dzm : nz - dzm, tcol : tcol + tw]))
+    ys = np.arange(maps[0].shape[1]) - tcol + shift
+    ok = np.ones(ys.shape, bool)
+    if y_bounds is not None:
+        ok = (ys >= y_bounds[0]) & (ys <= y_bounds[1])
+    if not ok.any():
+        return None, {**fail, "reason": "no y offset inside the allowed range"}
+    mean = np.mean(maps, axis=0)
+    masked = np.where(ok[None, :], mean, -1.0)
+    iz, iy = np.unravel_index(masked.argmax(), masked.shape)
+    peak = float(masked[iz, iy])
+    zz, yy = np.mgrid[: mean.shape[0], : mean.shape[1]]
+    far = (np.abs(zz - iz) > 4) | (np.abs(yy - iy) > 4)
+    other = float(np.where(far & ok[None, :], mean, -1.0).max())
+    votes = []
+    for r in maps:
+        jz, jy = np.unravel_index(np.where(ok[None, :], r, -1.0).argmax(), r.shape)
+        if abs(jz - iz) <= 3 and abs(jy - iy) <= 3:
+            votes.append(float(jy))
+    info = {
+        "orientation": orientation,
+        "matches": len(maps),
+        "inliers": len(votes),
+        "rms_px": float(np.std(votes)) if votes else float("nan"),
+        "ncc": peak,
+    }
+    enough = len(votes) >= max(2, (len(maps) + 1) // 2)
+    if not enough or peak < 0.15 or peak < 1.25 * other:
+        reason = (
+            f"no clear peak (ncc {peak:.2f}, next best {other:.2f}, "
+            f"{len(votes)}/{len(maps)} slabs agree)"
+        )
+        return None, {**info, "reason": reason}
+
+    def vertex(m1: float, m0: float, p1: float) -> float:
+        den = m1 - 2 * m0 + p1
+        return 0.0 if den >= 0 else float(np.clip(0.5 * (m1 - p1) / den, -0.5, 0.5))
+
+    dz_sub = dy_sub = 0.0
+    if 0 < iz < mean.shape[0] - 1:
+        dz_sub = vertex(mean[iz - 1, iy], mean[iz, iy], mean[iz + 1, iy])
+    if 0 < iy < mean.shape[1] - 1:
+        dy_sub = vertex(mean[iz, iy - 1], mean[iz, iy], mean[iz, iy + 1])
+    t = np.array([iz + dz_sub - dzm, ys[iy] + dy_sub])
+    return t, info
 
 
 def score_translation(
@@ -284,6 +388,11 @@ def register_chunks_sift(
     y_tolerance: float = 1.0,
     remove_static: int = 0,
     y_extent: str = "stitchingCrop",
+    pair_method: str = "sift",
+    ncc_template: float = 200,
+    ncc_dz_max: float = 100,
+    ncc_n_slabs: int = 5,
+    ncc_slab_thickness: int = 1024,
     debug_dir: Optional[str] = None,
     force: bool = False,
 ) -> None:
@@ -367,6 +476,20 @@ def register_chunks_sift(
         spread over the slice, and subtracted from every slab before SIFT. Use it when
         SIFT locks on structure that sits at the same pixel in every chunk (the y
         offset comes out near 0).
+    pair_method : {"sift", "ncc"}, default="sift"
+        How a pair is registered. ``ncc`` slides a strip of chunk k + 1 over chunk k
+        with a normalised cross-correlation (``ncc_pair``); it works on a few thick
+        slabs (``ncc_n_slabs`` of ``ncc_slab_thickness`` planes) instead of
+        ``n_slabs`` of ``slab_thickness``, and does not use ``epsilon``,
+        ``iterations`` or ``min_inliers``.
+    ncc_template : float, default=200
+        Width of the strip (full-resolution pixels), inside the true overlap.
+    ncc_dz_max : float, default=100
+        Largest |dz| searched (full-resolution pixels).
+    ncc_n_slabs : int, default=5
+        Slabs along x for ``pair_method="ncc"``.
+    ncc_slab_thickness : int, default=1024
+        x planes (full resolution) per slab for ``pair_method="ncc"``.
     debug_dir : str, optional
         Folder to write the overlap windows of failed pairs to (PNG, the first slab,
         both orientations), to look at what is being matched.
@@ -387,6 +510,8 @@ def register_chunks_sift(
         raise ValueError(f"orientation must be auto, fwd or rev, got {orientation!r}")
     if dz_sign not in (1, -1):
         raise ValueError("dz_sign must be 1 or -1")
+    if pair_method not in ("sift", "ncc"):
+        raise ValueError(f"pair_method must be sift or ncc, got {pair_method!r}")
     channels = [str(c) for c in channels]
     with open(yaml_path) as fh:
         params = yaml.safe_load(fh)
@@ -440,7 +565,8 @@ def register_chunks_sift(
                 slab_thickness, z_trim_start, z_trim_end, epsilon, iterations,
                 min_inliers, dz_sign, Path(out.format(channel=channel)), f,
                 None if debug_dir is None else Path(debug_dir), y_tolerance,
-                remove_static, y_extent,
+                remove_static, y_extent, pair_method, ncc_template, ncc_dz_max,
+                ncc_n_slabs, ncc_slab_thickness,
             )  # fmt: skip
 
 
@@ -615,11 +741,22 @@ def _register_channel(
     y_tolerance: float = 0.0,
     remove_static: int = 0,
     y_extent: str = "stitchingCrop",
+    pair_method: str = "sift",
+    ncc_template: float = 200,
+    ncc_dz_max: float = 100,
+    ncc_n_slabs: int = 5,
+    ncc_slab_thickness: int = 1024,
 ) -> None:
     """Register the chunk pairs of one channel and write its YAML (see the command)."""
     print(f"=== channel {channel} (camera {cam}) ===")
     nx = open_tile_array(chunks[firsts[0]], layer).shape[2]
-    x_planes = slab_x_planes(nx, layer, x_min, x_max, n_slabs, slab_thickness)
+    use_ncc = pair_method == "ncc"
+    if use_ncc:
+        x_planes = slab_x_planes(
+            nx, layer, x_min, x_max, ncc_n_slabs, max(1, int(ncc_slab_thickness // f))
+        )
+    else:
+        x_planes = slab_x_planes(nx, layer, x_min, x_max, n_slabs, slab_thickness)
     cache: dict[int, list[np.ndarray]] = {}
     static = None
     if remove_static > 0:
@@ -662,8 +799,8 @@ def _register_channel(
                 f"(= height - overlap {overlap / f:.0f})",
                 flush=True,
             )
-        a_fit, b_fit = a_all[0::2], b_all[0::2]
-        a_ev, b_ev = a_all[1::2], b_all[1::2]
+        a_fit, b_fit = (a_all, b_all) if use_ncc else (a_all[0::2], b_all[0::2])
+        a_ev, b_ev = (a_all, b_all) if use_ncc else (a_all[1::2], b_all[1::2])
         best: tuple[Optional[np.ndarray], dict[str, Any]] = (None, {})
         tried: list[str] = []
         for ori in ("fwd", "rev") if orientation == "auto" else (orientation,):
@@ -672,12 +809,20 @@ def _register_channel(
                 nominal_y = (height - overlap / f) * (1 if ori == "fwd" else -1)
                 tol = y_tolerance * overlap / f
                 y_bounds = (nominal_y - tol, nominal_y + tol)
-            t, info = sift_pair(
-                a_fit, b_fit, width, ori, epsilon, iterations, min_inliers, y_bounds
-            )
+            if use_ncc:
+                t, info = ncc_pair(
+                    a_fit, b_fit, width, ori, max(8, int(round(ncc_template / f))),
+                    int(round(ncc_dz_max / f)), y_bounds,
+                )  # fmt: skip
+            else:
+                t, info = sift_pair(
+                    a_fit, b_fit, width, ori, epsilon, iterations, min_inliers, y_bounds
+                )
             tried.append(f"{ori}: {info.get('reason', 'ok')}")
             if t is not None and (
-                best[0] is None or info["inliers"] > best[1]["inliers"]
+                best[0] is None
+                or (info["inliers"], info.get("ncc", 0))
+                > (best[1]["inliers"], best[1].get("ncc", 0))
             ):
                 best = (t, info)
             elif best[0] is None:
@@ -712,7 +857,9 @@ def _register_channel(
 
     ok = [p for p in pairs if p["status"] == "OK"]
     if not ok:
-        raise RuntimeError(f"channel {channel}: SIFT registered none of the pairs")
+        raise RuntimeError(
+            f"channel {channel}: {pair_method} registered none of the pairs"
+        )
     w = [p["info"]["inliers"] for p in ok]
     y_mean, keep_y = robust_average([p["y_offset"] for p in ok], w, 2.0)
     dz_mean, keep_z = robust_average([p["dz"] for p in ok], w, 1.0)
@@ -763,7 +910,7 @@ def _register_channel(
                 for p in pairs
             ],
             "settings": {
-                "method": "sift",
+                "method": pair_method,
                 "model": "translation",
                 "orientation": orientation,
                 "overlap": float(overlap),
