@@ -22,6 +22,7 @@ PathLike = Union[str, Path]
 STORED_AXES_ENV = "LINC_LSM_STORED_AXES"
 FLIP_Y_ENV = "LINC_LSM_FLIP_Y"
 BRIGHT_Z_ENV = "LINC_LSM_BRIGHT_Z"
+BRIGHT_Z_REG_ENV = "LINC_LSM_BRIGHT_Z_REG"
 BRIGHT_Z_PROBE_LAYER = 3
 
 
@@ -184,6 +185,18 @@ def bright_z_size() -> Optional[int]:
     return size if size > 0 else None
 
 
+def bright_z_reg_size() -> Optional[int]:
+    """Get the window size the registrations were made with (``LINC_LSM_BRIGHT_Z_REG``).
+
+    Used to stitch the whole z crop with registrations that were made on the
+    brightest ``LINC_LSM_BRIGHT_Z`` windows: the windows are found again and each
+    chunk is placed so that its window sits where it was registered.
+    """
+    text = os.environ.get(BRIGHT_Z_REG_ENV, "").strip()
+    size = int(text) if text else 0
+    return size if size > 0 else None
+
+
 @lru_cache(maxsize=4096)
 def _bright_z_start(
     path: str, z_lo: Optional[int], z_hi: Optional[int], size: int
@@ -205,7 +218,9 @@ def _bright_z_start(
     return (int(lo) + int(np.argmax(sums))) * 2**probe
 
 
-def bright_z_crop(tile_path: PathLike, crop: Crop) -> Crop:
+def bright_z_crop(
+    tile_path: PathLike, crop: Crop, size: Optional[int] = None
+) -> Crop:
     """Replace a crop's z range by the brightest window of the chunk.
 
     Parameters
@@ -215,6 +230,8 @@ def bright_z_crop(tile_path: PathLike, crop: Crop) -> Crop:
     crop : tuple
         ``(z_start, z_end, y_start, y_end)`` in full-resolution pixels; the window
         is searched inside the z range (the whole depth if None).
+    size : int, optional
+        Window size in full-resolution planes; default ``LINC_LSM_BRIGHT_Z``.
 
     Returns
     -------
@@ -222,7 +239,7 @@ def bright_z_crop(tile_path: PathLike, crop: Crop) -> Crop:
         The crop with z set to ``(start, start + size)``, unchanged if
         ``LINC_LSM_BRIGHT_Z`` is not set or the range is not larger than the size.
     """
-    size = bright_z_size()
+    size = bright_z_size() if size is None else size
     if size is None:
         return crop
     z0, z1, y0, y1 = crop
@@ -233,6 +250,43 @@ def bright_z_crop(tile_path: PathLike, crop: Crop) -> Crop:
         None if z1 is None else int(z1), size,
     )
     return (start, start + size, y0, y1)
+
+
+def window_offset(
+    tile_path: PathLike,
+    window_crop: Crop,
+    frame_z: tuple[Optional[int], Optional[int]],
+    vertical_flip: bool,
+    size: int,
+) -> int:
+    """Row of a brightest-z window's first plane inside a (flipped) z frame.
+
+    Parameters
+    ----------
+    tile_path : str or pathlib.Path
+        Chunk folder.
+    window_crop : tuple
+        Crop in which the window was searched (the split crop).
+    frame_z : tuple
+        z range (full resolution) of the frame, e.g. the stitching crop; None
+        entries mean the whole depth of the chunk.
+    vertical_flip : bool
+        Whether the frame is flipped along z (row 0 is then the last plane).
+    size : int
+        Window size, as given to ``bright_z_crop``.
+
+    Returns
+    -------
+    int
+        Full-resolution row of the window's first plane in the frame (negative if
+        the window starts before the frame).
+    """
+    depth = int(open_tile_array(tile_path, 0).shape[0])
+    z0, z1, _, _ = bright_z_crop(tile_path, window_crop, size)
+    z0, z1 = (0, depth) if z0 is None or z1 is None else (int(z0), int(z1))
+    f_lo = 0 if frame_z[0] is None else int(frame_z[0])
+    f_hi = depth if frame_z[1] is None else int(frame_z[1])
+    return f_hi - z1 if vertical_flip else z0 - f_lo
 
 
 def crop_and_flip(

@@ -95,13 +95,14 @@ from linc_convert.modalities.lsm.stitching_utils.corrections import (
 from linc_convert.modalities.lsm.register_chunks import chunk_number
 from linc_convert.modalities.lsm.stitching_utils.io import (
     atomic_write,
-    bright_z_crop,
+    bright_z_reg_size,
     bright_z_size,
     crop_and_flip,
     discover_tile_paths,
     level_range,
     open_tile_array,
     start_dask,
+    window_offset,
 )
 from linc_convert.modalities.lsm.stitching_utils.projections import (
     parse_kinds,
@@ -1267,13 +1268,23 @@ def stitch_chunks(
         )
         crop = split_crops[channel] if channel_registration else crops[channel]
         if bright_z_size() is not None:
-            # each chunk keeps only its brightest z window: put it back at its place
-            starts = [bright_z_crop(p, crop)[0] for p in tile_paths]
-            print(f"  brightest z window starts (full res): {starts}")
-            sign = -1 if flip else 1
+            # each chunk is its brightest z window and the registration (made on
+            # the same windows) already places the windows: nothing to add
+            print("  brightest z windows: chunks placed by their window registration")
+        elif bright_z_reg_size() is not None:
+            # the whole z crop is stitched with registrations made on brightest z
+            # windows: put every chunk where its window was registered
+            reg_crop = get_crops(
+                scan_parameters, camera_id, slice_number, kind="splitCrop",
+                include_z=True,
+            )[channel]  # fmt: skip
+            offsets = [
+                window_offset(p, reg_crop, crop[:2], flip, bright_z_reg_size())
+                for p in tile_paths
+            ]
+            print(f"  registration windows start at (full res): {offsets}")
             positions_z = [
-                int(z) + sign * int(round(s / 2**layer))
-                for z, s in zip(positions_z, starts)
+                int(z) - int(round(o / 2**layer)) for z, o in zip(positions_z, offsets)
             ]
         stitch_channel(
             tile_paths,
