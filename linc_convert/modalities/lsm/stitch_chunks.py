@@ -970,6 +970,7 @@ def stitch_chunks(
     projections: bool = True,
     projections_dir: Optional[str] = None,
     projection_z_crop: str = "0,0",
+    projection_z_range: str = "",
     projection_kinds: str = "max,min",
     projection_fraction: float = 0.1,
     projection_highpass_um: str = "10,20,20",
@@ -1066,6 +1067,12 @@ def stitch_chunks(
         ``"START,END"``: z planes (full-resolution pixels) left out at the start
         and end of z for the projections only. Existing projection TIFFs are not
         recomputed, so delete them to apply a new crop.
+    projection_z_range : str, default=""
+        ``"START,STOP"``: z planes (full-resolution pixels, STOP exclusive) kept
+        for the projections only; replaces ``projection_z_crop`` when set. At
+        pyramid level ``layer`` the planes are ``START/2**layer`` to
+        ``STOP/2**layer`` of the stitched volume (e.g. 600,1000 = planes 150-249
+        at layer 2).
     blend_ramp : {"cosine", "linear", "step"}, default="step"
         Mix of the two chunks across an overlap: ``step`` (no blend: previous
         chunk up to the midpoint of the overlap, then the new one), a raised
@@ -1313,14 +1320,32 @@ def stitch_chunks(
                 s_um / vs if s_um / vs >= 0.3 else 0.0
                 for s_um, vs in zip(highpass_um, voxel_size)
             )
+            z_start, z_end = crop_start, crop_end
+            if projection_z_range:
+                try:
+                    r0, r1 = (float(v) for v in str(projection_z_range).split(","))
+                    if not 0 <= r0 < r1:
+                        raise ValueError
+                except ValueError:
+                    raise ValueError(
+                        "projection_z_range must be 'START,STOP' (full-res px, "
+                        f"0 <= START < STOP), got {projection_z_range!r}"
+                    ) from None
+                import zarr
+
+                z_total = zarr.open_group(
+                    os.path.join(general_config.out, channel), mode="r"
+                )["0"].shape[0]
+                z_start = int(-(-r0 // (2**layer)))
+                z_end = max(0, z_total - int(-(-r1 // (2**layer))))
             write_projections(
                 os.path.join(general_config.out, channel),
                 projections_dir or os.path.join(general_config.out, "projections"),
                 slice_number,
                 channel,
                 memory_gb,
-                z_start=crop_start,
-                z_end=crop_end,
+                z_start=z_start,
+                z_end=z_end,
                 kinds=projection_kinds,
                 fraction=projection_fraction,
                 highpass_sigma=highpass_voxels,
