@@ -97,10 +97,13 @@ def get_vertical_flip(scan_parameters: Dict[str, Any], camera_id: int) -> bool:
 
 
 def get_skew_shear(scan_parameters: Dict[str, Any]) -> float:
-    """Compute the (negative) x shear per z step that undoes the oblique scan.
+    """Compute the x shear per z step that undoes the oblique scan.
 
-    ``x' = x - |shear| * z``; see ``corrections.shear_volume``.
+    Normally negative (``x' = x - |shear| * z``, raw x grows with z; see
+    ``corrections.shear_volume``). ``skewCorrection.reverse_direction: true``
+    flips the sign for scans whose raw x shrinks as z grows.
     """
-    delta = scan_parameters["acquisitionSettings"]["skewCorrection"]["delta_deg"]
+    skew = scan_parameters["acquisitionSettings"]["skewCorrection"]
     umps = scan_parameters["voxelSize_um"]["rawAcquisition"]
-    return -float(np.tan(np.deg2rad(delta)) * umps["z"] / umps["x"])
+    shear = -float(np.tan(np.deg2rad(skew["delta_deg"])) * umps["z"] / umps["x"])
+    return -shear if skew.get("reverse_direction", False) else shear
