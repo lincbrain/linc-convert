@@ -85,12 +85,43 @@ def _resize(arr: np.ndarray, shape: Tuple[int, int]) -> np.ndarray:
     return out[0, 0].numpy()
 
 
+def _repair_flat(
+    flat: np.ndarray, frames: np.ndarray, max_bad_fraction: float
+) -> np.ndarray:
+    """Replace a few bad flat-field pixels by their nearest good pixel.
+
+    Raises ``ValueError`` if more than ``max_bad_fraction`` of the pixels are
+    non-positive or non-finite (the fit itself is then unusable).
+    """
+    bad = ~np.isfinite(flat) | (flat <= 0)
+    if not bad.any():
+        return flat
+    fin = flat[np.isfinite(flat)]
+    rng = f"{fin.min():.4g}..{fin.max():.4g}" if fin.size else "none finite"
+    if bad.mean() > max_bad_fraction or bad.all():
+        raise ValueError(
+            "CIDRE: the flat field has non-positive or non-finite values "
+            f"({bad.mean():.1%} of {flat.shape} pixels, finite range {rng}, "
+            f"{frames.shape[0]} frames, frame mean {frames.mean():.4g}, "
+            f"frame max {frames.max():.4g})"
+        )
+    from scipy.ndimage import distance_transform_edt
+
+    idx = distance_transform_edt(bad, return_distances=False, return_indices=True)
+    print(
+        f"  CIDRE: {int(bad.sum())} of {bad.size} flat-field pixels ({bad.mean():.2%}) "
+        f"were non-positive (finite range {rng}); replaced by the nearest good pixel"
+    )
+    return flat[tuple(idx)]
+
+
 def fit_cidre(
     frames: np.ndarray,
     dark: Optional[np.ndarray] = None,
     max_iterations: Optional[int] = None,
     dark_source: str = "estimate",
     curvature_axes: Sequence[int] = (0,),
+    max_bad_fraction: float = 0.01,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Fit CIDRE to frames (n, z, y) and return the ``(noise, scaler)`` maps (z, y).
 
@@ -109,6 +140,9 @@ def fit_cidre(
         Axes of the (z, y) frames whose second derivative the smoothness penalty
         uses. ``(0,)`` (z only) means no penalty across y, so the flat field may
         vary freely along y; ``(0, 1)`` is the usual Laplacian.
+    max_bad_fraction : float, default=0.01
+        Share of flat-field pixels that may be non-positive or non-finite; they
+        are replaced by the nearest good pixel. More than that is an error.
 
     Returns
     -------
@@ -119,7 +153,8 @@ def fit_cidre(
     ------
     ValueError
         If ``dark_source`` is unknown or needs a missing ``dark``, there are fewer
-        than 2 frames, or the flat field has non-positive values.
+        than 2 frames, or more than ``max_bad_fraction`` of the flat field is
+        non-positive.
     ImportError
         If optix or torch is not installed.
     """
@@ -153,16 +188,7 @@ def fit_cidre(
         noise = np.zeros_like(flat) if dark is None else np.asarray(dark, np.float64)
     if noise.shape != flat.shape:
         noise = np.broadcast_to(noise, flat.shape)
-    if not np.isfinite(flat).all() or (flat <= 0).any():
-        bad = ~np.isfinite(flat) | (flat <= 0)
-        fin = flat[np.isfinite(flat)]
-        rng = f"{fin.min():.4g}..{fin.max():.4g}" if fin.size else "none finite"
-        raise ValueError(
-            "CIDRE: the flat field has non-positive or non-finite values "
-            f"({bad.mean():.1%} of {flat.shape} pixels, finite range {rng}, "
-            f"{frames.shape[0]} frames, frame mean {frames.mean():.4g}, "
-            f"frame max {frames.max():.4g})"
-        )
+    flat = _repair_flat(flat, frames, max_bad_fraction)
     scaler = flat.mean() / flat
     return noise.astype(np.float32), scaler.astype(np.float32)
 
