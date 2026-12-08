@@ -2,7 +2,7 @@
 
 import logging
 import os.path as op
-from typing import Annotated, Any, Dict, List, Optional, Union, Literal
+from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 import cyclopts
 import dask.array as da
@@ -353,7 +353,9 @@ def mosaic2d(
     print_grid: Optional[str] = None,
     tiff_output: Annotated[Optional[str], Parameter(name=["--tiff", "-t"])] = None,
     nifti_output: Optional[str] = None,
-    tile_overlap: float | tuple[float, float]  | list[float, float] | Literal["auto"]= 0.2,
+    tile_overlap: (
+        float | tuple[float, float] | list[float, float] | Literal["auto"]
+    ) = 0.2,
     circular_mean: bool = False,
     angle_to_rgb: bool = False,
     angle_units: Literal["deg", "rad"] = "deg",

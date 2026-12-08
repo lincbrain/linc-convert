@@ -6,6 +6,6 @@ try:
 
     __all__ = ["cli", "multi_slice", "single_volume", "generate_tile_config", "mosaic"]
 
-    from . import cli, multi_slice, single_volume, generate_tile_config, mosaic
+    from . import cli, generate_tile_config, mosaic, multi_slice, single_volume
 except ImportError:
     pass
