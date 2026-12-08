@@ -180,8 +180,15 @@ def _read_checkpoint(path: str, signature: dict) -> Optional[dict]:
             state = json.load(f)
     except (OSError, ValueError):
         return None
-    if state.get("signature") != signature:
-        print("  checkpoint was made with different inputs; starting over")
+    old = state.get("signature")
+    if old != signature:
+        old = old if isinstance(old, dict) else {}
+        keys = set(old) | set(signature)
+        diff = sorted(k for k in keys if old.get(k) != signature.get(k))
+        print(
+            "  checkpoint was made with different inputs "
+            f"({', '.join(diff) or 'signature'} changed); starting over"
+        )
         return None
     return state
 

@@ -48,6 +48,7 @@ from linc_convert.modalities.lsm.stitching_utils.corrections import (
     X_STRIDE,
     calibrate_tile,
     correction_paths,
+    weighted_nanmedian,
 )
 from linc_convert.modalities.lsm.stitching_utils.io import (
     crop_and_flip,
@@ -315,6 +316,8 @@ def create_corrections(
     crop_kind: str = "stitchingCrop",
     column_mask: bool = True,
     column_mask_fraction: float = 0.2,
+    brightness_weight_power: float = 0.0,
+    brightness_reference_percentile: float = 75.0,
 ) -> None:
     """Create the background-subtraction and zy-correction TIFFs.
 
@@ -390,6 +393,19 @@ def create_corrections(
         plain row-median calibration.
     column_mask_fraction : float, default=0.2
         Share of rows (0-1) that may be masked in a column that is kept.
+    brightness_weight_power : float, default=0.0
+        How strongly bright tissue counts more when the reference tiles are
+        combined. 0 = plain median over the tiles (rows without signal count as
+        1e-9 values). Above 0, each tile's multiplier at a (z, y) position is
+        weighted by that row's median signal ** power, so a dim row (mostly
+        background) counts less than a bright row at the same position in another
+        tile, and rows without usable signal do not count. 1 is a good start.
+        Not used with ``percentile_method``.
+    brightness_reference_percentile : float, default=75.0
+        With ``brightness_weight_power`` > 0, each tile's multipliers are
+        ``percentile / row signal`` (this percentile of the tile's row signals)
+        instead of ``median / row signal``, so dim rows do not pull the reference
+        down.
 
     Notes
     -----
@@ -503,28 +519,46 @@ def create_corrections(
         return
     noises: Dict[str, List[np.ndarray]] = {ch: [] for ch in todo}
     scalers: Dict[str, List[np.ndarray]] = {ch: [] for ch in todo}
+    signals: Dict[str, List[np.ndarray]] = {ch: [] for ch in todo}
+    weighted = brightness_weight_power > 0
     for ref_index in reference_tiles:
         path = tile_paths[ref_index - 1]
         print(f"[calibration] tile {ref_index}: {os.path.basename(path)}")
         tile = open_tile_array(path, layer, chunks=(128, 128, 128))
         for ch in todo:
             vol = crop_and_flip(tile, crops[ch], vertical_flip, layer, path)
-            noise_map, scaler_map = calibrate_tile(
+            noise_map, scaler_map, signal_map = calibrate_tile(
                 vol,
                 bg_len,
                 zy_threshold_multiplier,
                 x_stride,
                 column_mask_fraction if column_mask else None,
+                return_signal=True,
             )
+            if weighted:
+                # normalise by the tile's bright rows, not its median: dim rows
+                # (mostly background) must not lower the reference
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", category=RuntimeWarning)
+                    ref = np.nanpercentile(signal_map, brightness_reference_percentile)
+                if np.isfinite(ref) and ref > 0:
+                    scaler_map = ref / signal_map
             noises[ch].append(noise_map)
             scalers[ch].append(scaler_map)
+            signals[ch].append(signal_map)
             print(f"  channel {ch}: noise_map mean={noise_map.mean():.2f}")
 
     for ch in todo:
         noise = np.median(np.stack(noises[ch], axis=0), axis=0)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", category=RuntimeWarning)
-            scaler = np.nanmedian(np.stack(scalers[ch], axis=0), axis=0)
+            if weighted:
+                scaler = weighted_nanmedian(
+                    np.stack(scalers[ch], axis=0),
+                    np.stack(signals[ch], axis=0) ** brightness_weight_power,
+                )
+            else:
+                scaler = np.nanmedian(np.stack(scalers[ch], axis=0), axis=0)
         scaler = np.nan_to_num(scaler, nan=1e-9)
 
         write_tiff(results[ch]["noise"], noise)
