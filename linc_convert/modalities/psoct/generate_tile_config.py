@@ -651,7 +651,6 @@ def generate_tile_config(
         )
 
     # Generate tiles based on grid type
-    overlap = overlap_percentage
     generator_map = {
         "row-by-row": _generate_row_by_row,
         "column-by-column": _generate_column_by_column,
