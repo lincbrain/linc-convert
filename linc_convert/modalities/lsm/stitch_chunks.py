@@ -62,8 +62,8 @@ over.
 import json
 import os
 import shutil
-from dataclasses import dataclass
-from typing import Any, List, Optional, Tuple, Union
+from dataclasses import dataclass, replace
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import cyclopts
 import dask.array as da
@@ -97,6 +97,7 @@ from linc_convert.modalities.lsm.stitching_utils.io import (
     atomic_write,
     bright_z_reg_size,
     bright_z_size,
+    channel_reg_whole_z,
     corrections_whole_z,
     crop_and_flip,
     discover_tile_paths,
@@ -140,6 +141,9 @@ class RegisteredChannel:
 
     reg: ChannelRegistration
     ref_shape: Tuple[int, int, int]
+    # chunk number -> row (at the layer) of the reference's brightest window in its
+    # split frame; set when the registration was made on the whole split crop
+    ref_window_rows: Optional[Dict[int, int]] = None
 
 
 def _resolve_tile_paths(
@@ -788,6 +792,22 @@ def stitch_channel(
     sz, sy, sx = raw_shape
     z_out, _, x_out = sheared_shape(raw_shape, shear_x, abs(shear_z))
 
+    def reg_for(index: int) -> ChannelRegistration:
+        """Channel registration of one chunk (moved to its windows if needed).
+
+        A registration made on the whole split crop maps frame to frame; with the
+        chunks cut to their windows (rows ``o_mov`` of this channel's frame, ``o_ref``
+        of the reference's) the translation becomes ``t - o_ref e_z + A e_z o_mov``.
+        """
+        reg = registered.reg
+        if registered.ref_window_rows is None or bright_z_size() is None:
+            return reg
+        o_mov = window_rows(tile_paths[index], crop, vertical_flip, layer, 1).start
+        o_ref = registered.ref_window_rows[chunk_number(tile_paths[index])]
+        ez = np.array([1.0, 0.0, 0.0])
+        shift = -o_ref * ez + reg.matrix @ ez * o_mov
+        return replace(reg, translation=reg.translation + shift)
+
     def chunk_maps(index: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Noise map, scaler map and blend confidence of one chunk."""
         noise, scaler = load_corrections(corrections_dir, channel)
@@ -818,7 +838,7 @@ def stitch_channel(
                 scaler,
                 registered_weights(
                     sheared_weights(scaler, 0.0, scaler.shape[0]),
-                    registered.reg,
+                    reg_for(index),
                     shear_x,
                     shear_z,
                     raw_shape,
@@ -844,7 +864,7 @@ def stitch_channel(
         noise, scaler, weights = chunk_maps(index)
         data = register_tile(
             apply_corrections(raw, noise, scaler),
-            registered.reg,
+            reg_for(index),
             shear_x,
             shear_z,
             raw_shape,
@@ -889,6 +909,8 @@ def stitch_channel(
             "ref_shape": list(raw_shape),
             "split_shape": list(split_shape),
         }
+        if registered.ref_window_rows is not None:  # keeps earlier checkpoints valid
+            signature["registration"]["whole_z_windows"] = True
         print(
             f"channel {channel}: {describe(registered.reg)}; split chunk "
             f"{split_shape} -> reference geometry {raw_shape}"
@@ -1265,6 +1287,17 @@ def stitch_chunks(
         split_crops = get_crops(
             scan_parameters, camera_id, slice_number, kind="splitCrop", include_z=True
         )
+        ref_rows = None
+        if channel_reg_whole_z() and bright_z_size() is not None:
+            # registrations on the whole split crop: where each reference chunk's
+            # window sits in its frame (the stitch moves the affines to the windows)
+            ref_rows = {
+                chunk_number(p): window_offset(
+                    p, ref_split, ref_split[:2], ref_flip, bright_z_size()
+                ) // 2**layer
+                for p in ref_tiles
+            }
+            print("  channel registrations on the whole z crop, moved to the windows")
         for channel in channels:
             if channel == reference_channel and camera_id == reference_camera_id:
                 matrix, translation = np.eye(3), np.zeros(3)
@@ -1280,6 +1313,7 @@ def stitch_chunks(
                     registration_order,
                 ),
                 ref_shape,
+                ref_rows,
             )
         all_chunks = True  # the reference camera's chunk list does not apply
     for channel in channels:

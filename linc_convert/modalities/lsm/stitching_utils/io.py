@@ -24,6 +24,7 @@ FLIP_Y_ENV = "LINC_LSM_FLIP_Y"
 BRIGHT_Z_ENV = "LINC_LSM_BRIGHT_Z"
 BRIGHT_Z_REG_ENV = "LINC_LSM_BRIGHT_Z_REG"
 CORR_WHOLE_Z_ENV = "LINC_LSM_CORR_WHOLE_Z"
+CHANNEL_REG_WHOLE_Z_ENV = "LINC_LSM_CHANNEL_REG_WHOLE_Z"
 BRIGHT_Z_PROBE_LAYER = 3
 
 
@@ -205,6 +206,17 @@ def corrections_whole_z() -> bool:
     to each chunk's brightest window (``LINC_LSM_BRIGHT_Z``). Default: off.
     """
     flag = os.environ.get(CORR_WHOLE_Z_ENV, "").strip().lower()
+    return flag in ("1", "true", "yes", "on")
+
+
+def channel_reg_whole_z() -> bool:
+    """Return True if ``LINC_LSM_CHANNEL_REG_WHOLE_Z`` is set (1/true/yes/on).
+
+    The channel registrations were then made on the whole split crop, and the stitch
+    moves each chunk's affine to that chunk's brightest windows
+    (``LINC_LSM_BRIGHT_Z``). Default: off.
+    """
+    flag = os.environ.get(CHANNEL_REG_WHOLE_Z_ENV, "").strip().lower()
     return flag in ("1", "true", "yes", "on")
 
 
