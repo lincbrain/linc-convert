@@ -23,8 +23,6 @@ STORED_AXES_ENV = "LINC_LSM_STORED_AXES"
 FLIP_Y_ENV = "LINC_LSM_FLIP_Y"
 BRIGHT_Z_ENV = "LINC_LSM_BRIGHT_Z"
 BRIGHT_Z_REG_ENV = "LINC_LSM_BRIGHT_Z_REG"
-CORR_WHOLE_Z_ENV = "LINC_LSM_CORR_WHOLE_Z"
-CHANNEL_REG_WHOLE_Z_ENV = "LINC_LSM_CHANNEL_REG_WHOLE_Z"
 BRIGHT_Z_PROBE_LAYER = 3
 
 
@@ -199,27 +197,6 @@ def bright_z_reg_size() -> Optional[int]:
     return size if size > 0 else None
 
 
-def corrections_whole_z() -> bool:
-    """Return True if ``LINC_LSM_CORR_WHOLE_Z`` is set (1/true/yes/on).
-
-    The correction maps were then made on the whole z crop, and the stitch cuts them
-    to each chunk's brightest window (``LINC_LSM_BRIGHT_Z``). Default: off.
-    """
-    flag = os.environ.get(CORR_WHOLE_Z_ENV, "").strip().lower()
-    return flag in ("1", "true", "yes", "on")
-
-
-def channel_reg_whole_z() -> bool:
-    """Return True if ``LINC_LSM_CHANNEL_REG_WHOLE_Z`` is set (1/true/yes/on).
-
-    The channel registrations were then made on the whole split crop, and the stitch
-    moves each chunk's affine to that chunk's brightest windows
-    (``LINC_LSM_BRIGHT_Z``). Default: off.
-    """
-    flag = os.environ.get(CHANNEL_REG_WHOLE_Z_ENV, "").strip().lower()
-    return flag in ("1", "true", "yes", "on")
-
-
 @lru_cache(maxsize=4096)
 def _bright_z_start(
     path: str, z_lo: Optional[int], z_hi: Optional[int], size: int
@@ -310,37 +287,6 @@ def window_offset(
     f_lo = 0 if frame_z[0] is None else int(frame_z[0])
     f_hi = depth if frame_z[1] is None else int(frame_z[1])
     return f_hi - z1 if vertical_flip else z0 - f_lo
-
-
-def window_rows(
-    tile_path: PathLike, crop: Crop, vertical_flip: bool, layer: int, n_rows: int
-) -> slice:
-    """Rows of a chunk's brightest window in the (flipped) frame of a whole crop.
-
-    Parameters
-    ----------
-    tile_path : str or pathlib.Path
-        Chunk folder.
-    crop : tuple
-        Crop of the frame (``(z_start, z_end, y_start, y_end)``, full resolution).
-    vertical_flip : bool
-        Whether the frame is flipped along z.
-    layer : int
-        Pyramid level of the rows.
-    n_rows : int
-        Number of z planes of the window at ``layer``.
-
-    Returns
-    -------
-    slice
-        Rows of the window at ``layer``; maps made on the whole crop at ``layer``
-        are cut with it. Needs ``LINC_LSM_BRIGHT_Z``.
-    """
-    size = bright_z_size()
-    if size is None:
-        raise ValueError("window_rows needs LINC_LSM_BRIGHT_Z")
-    start = window_offset(tile_path, crop, crop[:2], vertical_flip, size) // 2**layer
-    return slice(start, start + n_rows)
 
 
 def crop_and_flip(

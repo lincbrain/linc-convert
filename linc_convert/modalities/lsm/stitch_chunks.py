@@ -62,8 +62,8 @@ over.
 import json
 import os
 import shutil
-from dataclasses import dataclass, replace
-from typing import Any, Dict, List, Optional, Tuple, Union
+from dataclasses import dataclass
+from typing import Any, List, Optional, Tuple, Union
 
 import cyclopts
 import dask.array as da
@@ -97,15 +97,12 @@ from linc_convert.modalities.lsm.stitching_utils.io import (
     atomic_write,
     bright_z_reg_size,
     bright_z_size,
-    channel_reg_whole_z,
-    corrections_whole_z,
     crop_and_flip,
     discover_tile_paths,
     level_range,
     open_tile_array,
     start_dask,
     window_offset,
-    window_rows,
 )
 from linc_convert.modalities.lsm.stitching_utils.projections import (
     parse_kinds,
@@ -141,9 +138,6 @@ class RegisteredChannel:
 
     reg: ChannelRegistration
     ref_shape: Tuple[int, int, int]
-    # chunk number -> row (at the layer) of the reference's brightest window in its
-    # split frame; set when the registration was made on the whole split crop
-    ref_window_rows: Optional[Dict[int, int]] = None
 
 
 def _resolve_tile_paths(
@@ -319,8 +313,7 @@ def _layout(
         Apply ``dz`` as a z offset between consecutive chunks.
     per_chunk : bool, default=False
         Use each chunk's own ``chunk_positions`` (from ``register_chunks_sift
-        --all_pairs``) instead of ``i * y_offset`` and ``i * dz``. With
-        ``dz_as_shear_z`` the z shear is the fitted slope of their z against y.
+        --all_pairs``) instead of ``i * y_offset`` and ``i * dz``.
 
     Returns
     -------
@@ -332,6 +325,8 @@ def _layout(
     positions_y, dz = load_tile_positions(coords, n)
     shear_z = 0.0
     if per_chunk:
+        if dz_as_shear_z:
+            raise ValueError("per_chunk_registration needs dz_as_offset, not shear")
         with open(coords) as f:
             listed = (yaml.safe_load(f) or {}).get("chunk_positions")
         if not listed:
@@ -349,19 +344,9 @@ def _layout(
         positions_y = [int(round((table[c]["y"] - y0) / scale)) for c in numbers]
         positions_z = (
             [int(round((table[c]["dz"] - z0) / scale)) for c in numbers]
-            if dz_as_offset and not dz_as_shear_z
+            if dz_as_offset
             else [0] * n
         )
-        if dz_as_shear_z:
-            # one z tilt for the whole mosaic: slope of the chunks' z against y
-            ys = np.array([table[c]["y"] - y0 for c in numbers], dtype=float)
-            zs = np.array([table[c]["dz"] - z0 for c in numbers], dtype=float)
-            slope = float(np.polyfit(ys, zs, 1)[0]) if n > 1 else 0.0
-            shear_z = -slope
-            print(
-                f"channel {channel}: z drift {slope:.6f} px per y px over {n} "
-                f"chunks -> shear_z = {shear_z:.6f}"
-            )
         n_avg = sum(not table[c]["own"] for c in numbers[1:])
         print(
             f"channel {channel}: per-chunk positions ({n_avg} of {n - 1} steps from "
@@ -801,39 +786,9 @@ def stitch_channel(
     sz, sy, sx = raw_shape
     z_out, _, x_out = sheared_shape(raw_shape, shear_x, abs(shear_z))
 
-    def reg_for(index: int) -> ChannelRegistration:
-        """Channel registration of one chunk (moved to its windows if needed).
-
-        A registration made on the whole split crop maps frame to frame; with the
-        chunks cut to their windows (rows ``o_mov`` of this channel's frame, ``o_ref``
-        of the reference's) the translation becomes ``t - o_ref e_z + A e_z o_mov``.
-        """
-        reg = registered.reg
-        if registered.ref_window_rows is None or bright_z_size() is None:
-            return reg
-        o_mov = window_rows(tile_paths[index], crop, vertical_flip, layer, 1).start
-        o_ref = registered.ref_window_rows[chunk_number(tile_paths[index])]
-        ez = np.array([1.0, 0.0, 0.0])
-        shift = -o_ref * ez + reg.matrix @ ez * o_mov
-        return replace(reg, translation=reg.translation + shift)
-
     def chunk_maps(index: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Noise map, scaler map and blend confidence of one chunk."""
         noise, scaler = load_corrections(corrections_dir, channel)
-        if corrections_whole_z() and bright_z_size() is not None:
-            # maps of the whole z crop: keep the rows of this chunk's window
-            n_rows = split_shape[0] if registered is not None else sz
-            rows = window_rows(tile_paths[index], crop, vertical_flip, layer, n_rows)
-            start = rows.start
-            if start < 0 or rows.stop > scaler.shape[0]:
-                raise ValueError(
-                    f"corrections for channel {channel} have {scaler.shape[0]} z "
-                    f"rows, the window of chunk {index} is rows {start}:"
-                    f"{rows.stop}; make them on the whole z crop "
-                    f"(without LINC_LSM_BRIGHT_Z) at layer {layer}"
-                )
-            noise = noise[rows]
-            scaler = scaler[rows]
         if registered is not None:
             if noise.shape != split_shape[:2] or scaler.shape != split_shape[:2]:
                 raise ValueError(
@@ -847,7 +802,7 @@ def stitch_channel(
                 scaler,
                 registered_weights(
                     sheared_weights(scaler, 0.0, scaler.shape[0]),
-                    reg_for(index),
+                    registered.reg,
                     shear_x,
                     shear_z,
                     raw_shape,
@@ -873,7 +828,7 @@ def stitch_channel(
         noise, scaler, weights = chunk_maps(index)
         data = register_tile(
             apply_corrections(raw, noise, scaler),
-            reg_for(index),
+            registered.reg,
             shear_x,
             shear_z,
             raw_shape,
@@ -918,8 +873,6 @@ def stitch_channel(
             "ref_shape": list(raw_shape),
             "split_shape": list(split_shape),
         }
-        if registered.ref_window_rows is not None:  # keeps earlier checkpoints valid
-            signature["registration"]["whole_z_windows"] = True
         print(
             f"channel {channel}: {describe(registered.reg)}; split chunk "
             f"{split_shape} -> reference geometry {raw_shape}"
@@ -1296,17 +1249,6 @@ def stitch_chunks(
         split_crops = get_crops(
             scan_parameters, camera_id, slice_number, kind="splitCrop", include_z=True
         )
-        ref_rows = None
-        if channel_reg_whole_z() and bright_z_size() is not None:
-            # registrations on the whole split crop: where each reference chunk's
-            # window sits in its frame (the stitch moves the affines to the windows)
-            ref_rows = {
-                chunk_number(p): window_offset(
-                    p, ref_split, ref_split[:2], ref_flip, bright_z_size()
-                ) // 2**layer
-                for p in ref_tiles
-            }
-            print("  channel registrations on the whole z crop, moved to the windows")
         for channel in channels:
             if channel == reference_channel and camera_id == reference_camera_id:
                 matrix, translation = np.eye(3), np.zeros(3)
@@ -1322,7 +1264,6 @@ def stitch_chunks(
                     registration_order,
                 ),
                 ref_shape,
-                ref_rows,
             )
         all_chunks = True  # the reference camera's chunk list does not apply
     for channel in channels:

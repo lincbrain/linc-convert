@@ -161,6 +161,8 @@ def ncc_pair(
     template: int,
     dz_max: int,
     y_bounds: Optional[tuple[float, float]] = None,
+    peak_ratio: float = 1.25,
+    exclude: int = 4,
 ) -> tuple[Optional[np.ndarray], dict[str, Any]]:
     """Find the translation ``t`` with ``p_A = p_B + t`` (z, y) by cross-correlation.
 
@@ -185,6 +187,10 @@ def ncc_pair(
         Largest |dz| searched (pixels of the slabs).
     y_bounds : tuple of float, optional
         Allowed range of the chunk's y offset (the returned ``t[1]``).
+    peak_ratio : float, default=1.25
+        The peak must be at least this many times higher than the next best peak.
+    exclude : int, default=4
+        Pixels around the peak (z and y) that do not count as a next best peak.
 
     Returns
     -------
@@ -214,7 +220,7 @@ def ncc_pair(
     iz, iy = np.unravel_index(masked.argmax(), masked.shape)
     peak = float(masked[iz, iy])
     zz, yy = np.mgrid[: mean.shape[0], : mean.shape[1]]
-    far = (np.abs(zz - iz) > 4) | (np.abs(yy - iy) > 4)
+    far = (np.abs(zz - iz) > exclude) | (np.abs(yy - iy) > exclude)
     other = float(np.where(far & ok[None, :], mean, -1.0).max())
     votes = []
     for r in maps:
@@ -229,7 +235,7 @@ def ncc_pair(
         "ncc": peak,
     }
     enough = len(votes) >= max(2, (len(maps) + 1) // 2)
-    if not enough or peak < 0.15 or peak < 1.25 * other:
+    if not enough or peak < 0.15 or peak < peak_ratio * other:
         reason = (
             f"no clear peak (ncc {peak:.2f}, next best {other:.2f}, "
             f"{len(votes)}/{len(maps)} slabs agree)"
@@ -393,6 +399,8 @@ def register_chunks_sift(
     ncc_dz_max: float = 100,
     ncc_n_slabs: int = 5,
     ncc_slab_thickness: int = 1024,
+    ncc_peak_ratio: float = 1.25,
+    ncc_peak_exclude: int = 4,
     debug_dir: Optional[str] = None,
     force: bool = False,
 ) -> None:
@@ -490,6 +498,12 @@ def register_chunks_sift(
         Slabs along x for ``pair_method="ncc"``.
     ncc_slab_thickness : int, default=1024
         x planes (full resolution) per slab for ``pair_method="ncc"``.
+    ncc_peak_ratio : float, default=1.25
+        ncc: the correlation peak must beat the next best peak by this factor.
+        Lower it (e.g. 1.1) if pairs fail with most slabs agreeing.
+    ncc_peak_exclude : int, default=4
+        ncc: pixels around the peak (at the registration layer) that are not
+        counted as a next best peak; raise it for a broad peak.
     debug_dir : str, optional
         Folder to write the overlap windows of failed pairs to (PNG, the first slab,
         both orientations), to look at what is being matched.
@@ -566,7 +580,7 @@ def register_chunks_sift(
                 min_inliers, dz_sign, Path(out.format(channel=channel)), f,
                 None if debug_dir is None else Path(debug_dir), y_tolerance,
                 remove_static, y_extent, pair_method, ncc_template, ncc_dz_max,
-                ncc_n_slabs, ncc_slab_thickness,
+                ncc_n_slabs, ncc_slab_thickness, ncc_peak_ratio, ncc_peak_exclude,
             )  # fmt: skip
 
 
@@ -746,6 +760,8 @@ def _register_channel(
     ncc_dz_max: float = 100,
     ncc_n_slabs: int = 5,
     ncc_slab_thickness: int = 1024,
+    ncc_peak_ratio: float = 1.25,
+    ncc_peak_exclude: int = 4,
 ) -> None:
     """Register the chunk pairs of one channel and write its YAML (see the command)."""
     print(f"=== channel {channel} (camera {cam}) ===")
@@ -812,7 +828,8 @@ def _register_channel(
             if use_ncc:
                 t, info = ncc_pair(
                     a_fit, b_fit, width, ori, max(8, int(round(ncc_template / f))),
-                    int(round(ncc_dz_max / f)), y_bounds,
+                    int(round(ncc_dz_max / f)), y_bounds, ncc_peak_ratio,
+                    int(ncc_peak_exclude),
                 )  # fmt: skip
             else:
                 t, info = sift_pair(
