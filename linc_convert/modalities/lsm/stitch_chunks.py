@@ -63,7 +63,7 @@ import json
 import os
 import shutil
 from dataclasses import dataclass
-from typing import List, Optional, Tuple, Union
+from typing import Any, List, Optional, Tuple, Union
 
 import cyclopts
 import dask.array as da
@@ -171,6 +171,18 @@ def _checkpoint_path(out_dir: str) -> str:
     return out_dir.rstrip("/") + ".stitch_checkpoint.json"
 
 
+def _canonical(value: Any) -> Any:
+    """Round floats (and nested floats) to 9 decimals, so that checkpoints
+    compare equal despite last-digit differences, e.g. ``tan`` on another CPU."""
+    if isinstance(value, float):
+        return round(value, 9)
+    if isinstance(value, dict):
+        return {k: _canonical(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_canonical(v) for v in value]
+    return value
+
+
 def _read_checkpoint(path: str, signature: dict) -> Optional[dict]:
     """Return the checkpoint if it exists and belongs to this exact stitch."""
     if not os.path.exists(path):
@@ -181,10 +193,12 @@ def _read_checkpoint(path: str, signature: dict) -> Optional[dict]:
     except (OSError, ValueError):
         return None
     old = state.get("signature")
-    if old != signature:
+    if _canonical(old) != _canonical(signature):
         old = old if isinstance(old, dict) else {}
         keys = set(old) | set(signature)
-        diff = sorted(k for k in keys if old.get(k) != signature.get(k))
+        diff = sorted(
+            k for k in keys if _canonical(old.get(k)) != _canonical(signature.get(k))
+        )
         print(
             "  checkpoint was made with different inputs "
             f"({', '.join(diff) or 'signature'} changed); starting over"
