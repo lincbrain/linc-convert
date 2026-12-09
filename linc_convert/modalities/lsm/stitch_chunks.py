@@ -319,7 +319,8 @@ def _layout(
         Apply ``dz`` as a z offset between consecutive chunks.
     per_chunk : bool, default=False
         Use each chunk's own ``chunk_positions`` (from ``register_chunks_sift
-        --all_pairs``) instead of ``i * y_offset`` and ``i * dz``.
+        --all_pairs``) instead of ``i * y_offset`` and ``i * dz``. With
+        ``dz_as_shear_z`` the z shear is the fitted slope of their z against y.
 
     Returns
     -------
@@ -331,8 +332,6 @@ def _layout(
     positions_y, dz = load_tile_positions(coords, n)
     shear_z = 0.0
     if per_chunk:
-        if dz_as_shear_z:
-            raise ValueError("per_chunk_registration needs dz_as_offset, not shear")
         with open(coords) as f:
             listed = (yaml.safe_load(f) or {}).get("chunk_positions")
         if not listed:
@@ -350,9 +349,19 @@ def _layout(
         positions_y = [int(round((table[c]["y"] - y0) / scale)) for c in numbers]
         positions_z = (
             [int(round((table[c]["dz"] - z0) / scale)) for c in numbers]
-            if dz_as_offset
+            if dz_as_offset and not dz_as_shear_z
             else [0] * n
         )
+        if dz_as_shear_z:
+            # one z tilt for the whole mosaic: slope of the chunks' z against y
+            ys = np.array([table[c]["y"] - y0 for c in numbers], dtype=float)
+            zs = np.array([table[c]["dz"] - z0 for c in numbers], dtype=float)
+            slope = float(np.polyfit(ys, zs, 1)[0]) if n > 1 else 0.0
+            shear_z = -slope
+            print(
+                f"channel {channel}: z drift {slope:.6f} px per y px over {n} "
+                f"chunks -> shear_z = {shear_z:.6f}"
+            )
         n_avg = sum(not table[c]["own"] for c in numbers[1:])
         print(
             f"channel {channel}: per-chunk positions ({n_avg} of {n - 1} steps from "
