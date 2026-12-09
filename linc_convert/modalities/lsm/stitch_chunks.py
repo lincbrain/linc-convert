@@ -97,12 +97,14 @@ from linc_convert.modalities.lsm.stitching_utils.io import (
     atomic_write,
     bright_z_reg_size,
     bright_z_size,
+    corrections_whole_z,
     crop_and_flip,
     discover_tile_paths,
     level_range,
     open_tile_array,
     start_dask,
     window_offset,
+    window_rows,
 )
 from linc_convert.modalities.lsm.stitching_utils.projections import (
     parse_kinds,
@@ -789,6 +791,20 @@ def stitch_channel(
     def chunk_maps(index: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Noise map, scaler map and blend confidence of one chunk."""
         noise, scaler = load_corrections(corrections_dir, channel)
+        if corrections_whole_z() and bright_z_size() is not None:
+            # maps of the whole z crop: keep the rows of this chunk's window
+            n_rows = split_shape[0] if registered is not None else sz
+            rows = window_rows(tile_paths[index], crop, vertical_flip, layer, n_rows)
+            start = rows.start
+            if start < 0 or rows.stop > scaler.shape[0]:
+                raise ValueError(
+                    f"corrections for channel {channel} have {scaler.shape[0]} z "
+                    f"rows, the window of chunk {index} is rows {start}:"
+                    f"{rows.stop}; make them on the whole z crop "
+                    f"(without LINC_LSM_BRIGHT_Z) at layer {layer}"
+                )
+            noise = noise[rows]
+            scaler = scaler[rows]
         if registered is not None:
             if noise.shape != split_shape[:2] or scaler.shape != split_shape[:2]:
                 raise ValueError(
