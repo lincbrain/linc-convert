@@ -1,5 +1,6 @@
 """Reading and writing to files for stitching."""
 
+import json
 import math
 import os
 from functools import lru_cache
@@ -24,6 +25,7 @@ FLIP_Y_ENV = "LINC_LSM_FLIP_Y"
 BRIGHT_Z_ENV = "LINC_LSM_BRIGHT_Z"
 BRIGHT_Z_REG_ENV = "LINC_LSM_BRIGHT_Z_REG"
 BRIGHT_Z_PROBE_LAYER = 3
+SKIP_INCOMPLETE_ENV = "LINC_LSM_SKIP_INCOMPLETE"
 
 
 def flip_y_enabled() -> bool:
@@ -33,6 +35,60 @@ def flip_y_enabled() -> bool:
     """
     flag = os.environ.get(FLIP_Y_ENV, "").strip().lower()
     return flag in ("1", "true", "yes", "on")
+
+
+def skip_incomplete_enabled() -> bool:
+    """Return True if ``LINC_LSM_SKIP_INCOMPLETE`` is set (1/true/yes/on).
+
+    Chunk folders that are only partly downloaded are then left out of every
+    chunk listing. Default: off.
+    """
+    flag = os.environ.get(SKIP_INCOMPLETE_ENV, "").strip().lower()
+    return flag in ("1", "true", "yes", "on")
+
+
+def incomplete_reason(path: PathLike) -> Optional[str]:
+    """Return why a chunk folder looks partly downloaded, or None if it looks whole.
+
+    Checks that the root and every pyramid level have a readable ``zarr.json`` and
+    that every level has a ``c`` folder with at least one file. Chunk data files
+    are not read.
+
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        Chunk ``.ome.zarr`` folder.
+
+    Returns
+    -------
+    str or None
+        The reason, or None if the folder looks complete.
+    """
+    path = Path(path)
+    try:
+        with open(path / "zarr.json") as fh:
+            meta = json.load(fh)
+        levels = [
+            d["path"] for d in meta["attributes"]["ome"]["multiscales"][0]["datasets"]
+        ]
+    except (OSError, ValueError, KeyError, IndexError) as exc:
+        return f"root zarr.json missing or unreadable ({type(exc).__name__})"
+    for level in levels:
+        try:
+            with open(path / level / "zarr.json") as fh:
+                json.load(fh)
+        except (OSError, ValueError) as exc:
+            return f"level {level}: zarr.json missing or unreadable ({exc})"
+        try:
+            with os.scandir(path / level / "c") as it:
+                if next(it, None) is None:
+                    return f"level {level}: no chunk files"
+        except OSError:
+            return f"level {level}: no chunk folder"
+    return None
+
+
+_REPORTED: set = set()
 
 
 def stored_axes_permutation() -> Tuple[int, int, int]:
@@ -76,11 +132,27 @@ def discover_tile_paths(input_path: str, camera_id: int) -> List[str]:
     ------
     ValueError
         If no chunk folder is found for the camera.
+
+    Notes
+    -----
+    With ``LINC_LSM_SKIP_INCOMPLETE`` set, partly downloaded chunk folders are left
+    out (and reported once). Chunk numbers can then have gaps.
     """
     tokens = [f"acq-camera-{camera_id:02d}", f"acq-camera{camera_id:02d}"]
     paths = sorted(
         {p for t in tokens for p in glob(os.path.join(input_path, f"*{t}*.ome.zarr"))}
     )
+    if skip_incomplete_enabled():
+        kept = []
+        for p in paths:
+            why = incomplete_reason(p)
+            if why is None:
+                kept.append(p)
+            elif p not in _REPORTED:
+                _REPORTED.add(p)
+                name = os.path.basename(p)
+                print(f"WARNING: skipping incomplete chunk {name}: {why}")
+        paths = kept
     if not paths:
         raise ValueError(
             f"No tile folders found for camera {camera_id} "

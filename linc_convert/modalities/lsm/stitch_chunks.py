@@ -101,6 +101,7 @@ from linc_convert.modalities.lsm.stitching_utils.io import (
     discover_tile_paths,
     level_range,
     open_tile_array,
+    skip_incomplete_enabled,
     start_dask,
     window_offset,
 )
@@ -140,6 +141,19 @@ class RegisteredChannel:
     ref_shape: Tuple[int, int, int]
 
 
+def _require_contiguous(tile_paths: List[str], camera_id: int) -> None:
+    """Stop if chunks are missing in the middle (chunks are placed by position)."""
+    numbers = [chunk_number(p) for p in tile_paths]
+    gaps = sorted(set(range(min(numbers), max(numbers) + 1)) - set(numbers))
+    if gaps:
+        raise ValueError(
+            f"camera {camera_id}: chunks {gaps} are missing or incomplete between "
+            f"chunk {min(numbers)} and {max(numbers)}: the stitch places chunks by "
+            "position and would shift the ones after the gap. Finish the download "
+            "or use a y window of contiguous chunks."
+        )
+
+
 def _resolve_tile_paths(
     input_path: str, camera_id: int, coords_path: str, all_chunks: bool = False
 ) -> List[str]:
@@ -147,7 +161,10 @@ def _resolve_tile_paths(
     with open(coords_path) as f:
         listed = (yaml.safe_load(f) or {}).get("chunks")
     if all_chunks or not listed:
-        return discover_tile_paths(input_path, camera_id)
+        paths = discover_tile_paths(input_path, camera_id)
+        if skip_incomplete_enabled():
+            _require_contiguous(paths, camera_id)
+        return paths
     tile_paths = [
         os.path.join(input_path, os.path.basename(str(c).rstrip("/"))) for c in listed
     ]
