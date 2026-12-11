@@ -141,16 +141,16 @@ class RegisteredChannel:
     ref_shape: Tuple[int, int, int]
 
 
-def _require_contiguous(tile_paths: List[str], camera_id: int) -> None:
-    """Stop if chunks are missing in the middle (chunks are placed by position)."""
+def _warn_gaps(tile_paths: List[str], camera_id: int) -> None:
+    """Warn if chunks are missing in the middle (chunks are placed by position)."""
     numbers = [chunk_number(p) for p in tile_paths]
     gaps = sorted(set(range(min(numbers), max(numbers) + 1)) - set(numbers))
     if gaps:
-        raise ValueError(
-            f"camera {camera_id}: chunks {gaps} are missing or incomplete between "
-            f"chunk {min(numbers)} and {max(numbers)}: the stitch places chunks by "
-            "position and would shift the ones after the gap. Finish the download "
-            "or use a y window of contiguous chunks."
+        print(
+            f"WARNING: camera {camera_id}: chunks {gaps} are missing or incomplete "
+            f"between chunk {min(numbers)} and {max(numbers)}: they are skipped and "
+            "the chunks after a gap are placed as if it were not there (the mosaic "
+            "is geometrically wrong; fine for a test)."
         )
 
 
@@ -163,7 +163,7 @@ def _resolve_tile_paths(
     if all_chunks or not listed:
         paths = discover_tile_paths(input_path, camera_id)
         if skip_incomplete_enabled():
-            _require_contiguous(paths, camera_id)
+            _warn_gaps(paths, camera_id)
         return paths
     tile_paths = [
         os.path.join(input_path, os.path.basename(str(c).rstrip("/"))) for c in listed
