@@ -107,3 +107,32 @@ def get_skew_shear(scan_parameters: Dict[str, Any]) -> float:
     umps = scan_parameters["voxelSize_um"]["rawAcquisition"]
     shear = -float(np.tan(np.deg2rad(skew["delta_deg"])) * umps["z"] / umps["x"])
     return -shear if skew.get("reverse_direction", False) else shear
+
+
+def get_output_voxel_size(scan_parameters: Dict[str, Any]) -> List[float]:
+    """Voxel size (x, y, z) in micrometres of the deskewed, stitched volume.
+
+    x and y are ``voxelSize_um.rawAcquisition`` x and y; z is the raw z divided by
+    ``cos(skewCorrection.delta_deg)``.
+
+    Raises
+    ------
+    KeyError
+        If the raw voxel size or the skew angle is missing.
+    ValueError
+        If ``delta_deg`` is not below 90 degrees in magnitude.
+    """
+    try:
+        raw = scan_parameters["voxelSize_um"]["rawAcquisition"]
+        delta = float(scan_parameters["acquisitionSettings"]["skewCorrection"][
+            "delta_deg"
+        ])  # fmt: skip
+        x, y, z = float(raw["x"]), float(raw["y"]), float(raw["z"])
+    except (KeyError, TypeError):
+        raise KeyError(
+            "the metadata YAML needs voxelSize_um.rawAcquisition.{x,y,z} and "
+            "acquisitionSettings.skewCorrection.delta_deg (or pass voxel_size)"
+        ) from None
+    if not abs(delta) < 90:
+        raise ValueError(f"delta_deg must be below 90 degrees, got {delta}")
+    return [x, y, z / float(np.cos(np.deg2rad(delta)))]

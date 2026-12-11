@@ -1,500 +1,357 @@
-"""Register consecutive raw LSM chunks with multiview-stitcher (z and y only).
+"""Register consecutive chunks with SIFT (translation in z and y), auto-chosen pairs.
 
-Note: registration is still in development and does not work yet.
+Writes, per channel, a YAML with ``weighted_average`` (``y_offset``, ``dz`` and
+``mean_quality``) plus the per-pair results, which ``stitch_chunks`` reads. x is
+never registered.
 
-Reads existing local files only (never contacts DANDI). Each chunk is cropped to the
-channel's ``splitCrop`` y range (all z) and flipped in z per the camera's
-``verticalFlip``. The start offset comes from ``overlap``, the estimated y overlap in
-full-resolution pixels; ``overlap_factor`` scales it so that a larger true overlap is
-still inside the registered window (the result is an absolute y offset, independent
-of the factor). ``z_trim_start`` / ``z_trim_end`` cut z planes from the registration
-volumes only. The row background is subtracted (or the ``create_corrections`` maps are
-applied), then the whole overlap volume is registered by 3-D phase correlation; x is
-never translated (its fitted shift is printed and forced to 0).
+The pairs (chunk k, chunk k + 1) are not chosen by hand: every chunk is scanned for
+tissue (as for the CIDRE reference tiles and ``register_channels``) and the pairs
+where both chunks have the most tissue are used, spread over the tissue-rich middle.
 
-``layer`` is the pyramid level (0 = full resolution); use ``layer >= 1`` for
-full-size chunks. The output YAML holds the quality-weighted average z shift and y
-offset (full-resolution pixels), the mean quality and the per-pair results.
+For a pair, the channel's chunks are cut to the ``splitCrop`` and flipped as the
+stitch does, then to the ``stitchingCrop`` in y and trimmed in z. "Slabs" (z-y max
+projections over a few x planes, spread along x) are made, and the overlap windows
+(``overlap * overlap_factor`` rows at the end of chunk k and the start of chunk k + 1)
+are compared with SIFT keypoints + RANSAC (translation only). The matches of the fit
+slabs (every other slab) are pooled; the held-out slabs score the result with the NCC
+of difference-of-Gaussian images.
+
+Convention (full-resolution pixels, split + flipped chunk frames): a feature at
+``(z, y)`` in chunk k + 1 is at ``(z + dz, y + y_offset)`` in chunk k.
+
+Usage::
+
+    linc-convert lsm register_chunks <slice dir> --yaml_path meta.yaml \
+        --slice_number 36 --channels 594 --channels 660 --channels 488 \
+        --channels 561 --overlap_cam1 300 --overlap_cam2 324 \
+        --x_min 7100 --x_max 42300 --out "registration/slice036_{channel}.yaml"
 """
 
-import re
-import time
-import warnings
+import os
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, List, Optional
 
 import cyclopts
-import dask.array as da
 import numpy as np
 import yaml
+from scipy import ndimage as ndi
+from skimage.feature import match_template  # pylint: disable=no-name-in-module
 
 from linc_convert.modalities.lsm.cli import lsm
-from linc_convert.modalities.lsm.stitching_utils.corrections import (
-    load_corrections,
+from linc_convert.modalities.lsm.register_channels import (
+    _camera_of,
+    _chunks_by_number,
+    _region,
+    load_slabs,
+    slab_x_planes,
+    tissue_fractions,
 )
 from linc_convert.modalities.lsm.stitching_utils.io import (
-    crop_and_flip,
     open_tile_array,
     write_yaml,
 )
-from linc_convert.modalities.lsm.stitching_utils.registration import (
-    Pair,
-    average_pairs,
-    read_volume_rows,
-    register_volume_zy,
+from linc_convert.modalities.lsm.stitching_utils.sift_registration import (
+    RegistrationFailed,
+    dog_image,
+    ncc,
+    sift_register,
 )
-from linc_convert.modalities.lsm.stitching_utils.scan_metadata import (
-    get_crop,
-    get_vertical_flip,
+from linc_convert.modalities.lsm.stitching_utils.tile_selection import (
+    choose_reference_tiles,
 )
-from linc_convert.utils.zarr_config import autoconfig
-
-PathLike = Union[str, Path]
 
 
-def chunk_number(path: PathLike) -> int:
-    """Read the chunk number from a chunk folder name (``..._chunk-0023_...`` is 23)."""
-    found = re.search(r"chunk-?(\d+)", Path(path).name)
-    if found is None:
-        raise ValueError(f"cannot read the chunk number from {Path(path).name}")
-    return int(found.group(1))
-
-
-def load_chunk(
-    path: PathLike,
-    slice_numb: int,
-    camera_numb: int,
-    channel: str,
-    layer: int,
-    params: dict[str, Any],
-) -> da.Array:
-    """Open one raw chunk lazily, cropped to its ``splitCrop`` y range and flipped.
+def overlap_windows(
+    a: np.ndarray, b: np.ndarray, width: int, orientation: str
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Cut the overlap windows of two consecutive chunk images.
 
     Parameters
     ----------
-    path : str or pathlib.Path
-        Chunk ``.ome.zarr`` folder.
-    slice_numb : int
-        Physical slice number (selects the crop definitions).
-    camera_numb : int
-        Camera number (1 or 2).
-    channel : str
-        Channel name, e.g. ``"594"``.
-    layer : int
-        Pyramid level (0 = full resolution).
-    params : dict
-        Parsed scan metadata YAML.
+    a, b : numpy.ndarray
+        z-y images of chunk k and chunk k + 1 (same size).
+    width : int
+        Window width in y.
+    orientation : {"fwd", "rev"}
+        ``fwd``: the end of chunk k overlaps the start of chunk k + 1; ``rev``: the
+        start of chunk k overlaps the end of chunk k + 1.
 
     Returns
     -------
-    dask.array.Array
-        Lazy volume, shape (Z, Y, X).
-
-    Raises
-    ------
-    FileNotFoundError
-        If the chunk folder does not exist.
+    window_a, window_b : numpy.ndarray
+        The windows.
+    shift : float
+        y position of ``window_a`` minus that of ``window_b`` in their chunks; the
+        window translation plus this is the translation of chunk k + 1 into chunk k.
     """
-    arr = open_tile_array(path, layer)
-    crop = get_crop(
-        params, camera_numb, slice_numb, channel, kind="splitCrop", include_z=True
-    )
-    flip = get_vertical_flip(params, camera_numb)
-    vol = crop_and_flip(arr, crop, flip, layer, path)
-    print(
-        f"  {Path(path).name}: splitCrop y {crop[2]}:{crop[3]} "
-        f"(layer {layer}, array {arr.shape})"
-    )
-    return vol
+    h = a.shape[1]
+    if orientation == "fwd":
+        return a[:, h - width :], b[:, :width], float(h - width)
+    return a[:, :width], b[:, h - width :], -float(h - width)
 
 
-def z_trim_planes(
-    z_trim_end: float, layer: int, depth: int, name: str = "z_trim_end"
-) -> int:
-    """Count the z planes at ``layer`` that ``z_trim_end`` full-resolution px remove.
-
-    Rounded up so a requested empty region is fully removed.
+def sift_pair(
+    a_slabs: list[np.ndarray],
+    b_slabs: list[np.ndarray],
+    width: int,
+    orientation: str,
+    epsilon: float,
+    iterations: int,
+    min_inliers: int,
+    y_bounds: Optional[tuple[float, float]] = None,
+) -> tuple[Optional[np.ndarray], dict[str, Any]]:
+    """Find the translation ``t`` with ``p_A = p_B + t`` (z, y) from SIFT matches.
 
     Parameters
     ----------
-    z_trim_end : float
-        Planes to remove from the end of z, in full-resolution pixels (>= 0).
-    layer : int
-        Pyramid level of the volume.
-    depth : int
-        Number of z planes of the volume at ``layer``.
-    name : str, default="z_trim_end"
-        Parameter name used in error messages.
+    a_slabs, b_slabs : list of numpy.ndarray
+        z-y slabs of chunk k and k + 1 (the slabs used for fitting).
+    width : int
+        Overlap window width in y.
+    orientation : {"fwd", "rev"}
+        See ``overlap_windows``.
+    epsilon : float
+        RANSAC inlier distance in pixels (at most 3 is used).
+    iterations : int
+        RANSAC iterations.
+    min_inliers : int
+        Fewest inliers accepted.
+    y_bounds : tuple of float, optional
+        Allowed range of the chunk's y offset (the returned ``t[1]``); matches that
+        imply another offset are dropped.
 
     Returns
     -------
-    int
-        Planes to cut at ``layer``.
-
-    Raises
-    ------
-    ValueError
-        If ``z_trim_end`` is negative or would remove every plane.
+    t : numpy.ndarray or None
+        ``(dz, dy)`` in pixels of the slabs; None if SIFT found no consensus.
+    info : dict
+        ``orientation``, ``matches``, ``inliers`` and ``rms_px``.
     """
-    if z_trim_end < 0:
-        raise ValueError(f"{name} must be >= 0")
-    planes = int(-(-float(z_trim_end) // (2**layer)))
-    if planes >= depth:
-        raise ValueError(
-            f"{name} {z_trim_end:g} full-res px removes {planes} of "
-            f"the {depth} z planes at layer {layer}"
-        )
-    return planes
+    wins = [overlap_windows(a, b, width, orientation) for a, b in zip(a_slabs, b_slabs)]
+    shift = wins[0][2]
+    bounds = None
+    if y_bounds is not None:
+        bounds = ((-np.inf, y_bounds[0] - shift), (np.inf, y_bounds[1] - shift))
+    try:
+        _, t, info = sift_register(
+            [w[0] for w in wins], [w[1] for w in wins], "translation", epsilon,
+            iterations, min_inliers, 3.0, translation_bounds=bounds,
+        )  # fmt: skip
+    except RegistrationFailed as err:
+        return None, {"orientation": orientation, "matches": 0, "inliers": 0,
+                      "reason": str(err)}  # fmt: skip
+    t = np.asarray(t, dtype=float) + np.array([0.0, shift])
+    return t, {"orientation": orientation, **info}
 
 
-def _block_mean(frame: np.ndarray, factor: int) -> np.ndarray:
-    """Mean over ``factor`` x ``factor`` blocks, ignoring NaN (all-NaN stays NaN)."""
-    if factor == 1:
-        return frame
-    nz, ny = frame.shape
-    pz, py = -nz % factor, -ny % factor
-    padded = np.pad(frame, ((0, pz), (0, py)), constant_values=np.nan)
-    blocks = padded.reshape(
-        padded.shape[0] // factor, factor, padded.shape[1] // factor, factor
-    )
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", category=RuntimeWarning)
-        return np.nanmean(blocks, axis=(1, 3)).astype(np.float32)
+def _prep_ncc(img: np.ndarray) -> np.ndarray:
+    """Log, difference-of-Gaussians high-pass (sigma 8) and unit variance."""
+    a = np.log1p(np.maximum(img, 0).astype(np.float32))
+    a = a - ndi.gaussian_filter(a, 8)
+    return ndi.gaussian_filter(a, 1.0) / (a.std() + 1e-6)
 
 
-def registration_corrections(
-    path: PathLike,
-    slice_numb: int,
-    camera_numb: int,
-    channel: str,
-    layer: int,
-    params: dict[str, Any],
-    corrections_dir: PathLike,
-    corrections_layer: int = 0,
-    corrections_crop: str = "stitchingCrop",
-) -> tuple[np.ndarray, np.ndarray]:
-    """Load the noise and scaler maps of a chunk, laid out on the registration volume.
+def ncc_pair(
+    a_slabs: list[np.ndarray],
+    b_slabs: list[np.ndarray],
+    width: int,
+    orientation: str,
+    template: int,
+    dz_max: int,
+    y_bounds: Optional[tuple[float, float]] = None,
+    peak_ratio: float = 1.25,
+    exclude: int = 4,
+) -> tuple[Optional[np.ndarray], dict[str, Any]]:
+    """Find the translation ``t`` with ``p_A = p_B + t`` (z, y) by cross-correlation.
 
-    The maps (made at ``corrections_layer`` for ``corrections_crop``) are put back into
-    the raw chunk's frame, averaged down to ``layer`` and cut to the ``splitCrop``
-    registration volume. Rows they do not cover get scaler 1 and noise NaN (the
-    background is then measured from the chunk).
+    A strip of chunk k + 1 (``template`` columns at its start for ``fwd``, at its end
+    for ``rev``) is slid over the window of chunk k with a normalised
+    cross-correlation of high-passed images. The correlation maps of all slabs are
+    averaged, the best peak inside ``y_bounds`` is taken (with a parabola for the
+    sub-pixel position) and accepted if most slabs peak at the same place and it
+    clearly beats the next best peak.
 
     Parameters
     ----------
-    path : str or pathlib.Path
-        Chunk ``.ome.zarr`` folder.
-    slice_numb, camera_numb : int
-        Slice and camera (select the crop definitions).
-    channel : str
-        Channel name.
-    layer : int
-        Pyramid level the chunks are registered at.
-    params : dict
-        Parsed scan metadata YAML.
-    corrections_dir : str or pathlib.Path
-        Folder written by ``create_corrections``.
-    corrections_layer : int, default=0
-        Pyramid level ``create_corrections`` was run at.
-    corrections_crop : {"stitchingCrop", "splitCrop"}, default="stitchingCrop"
-        Crop the maps were made for.
+    a_slabs, b_slabs : list of numpy.ndarray
+        z-y slabs of chunk k and k + 1.
+    width : int
+        Overlap window width in y.
+    orientation : {"fwd", "rev"}
+        See ``overlap_windows``.
+    template : int
+        Template width in y (pixels of the slabs); at most ``width``.
+    dz_max : int
+        Largest |dz| searched (pixels of the slabs).
+    y_bounds : tuple of float, optional
+        Allowed range of the chunk's y offset (the returned ``t[1]``).
+    peak_ratio : float, default=1.25
+        The peak must be at least this many times higher than the next best peak.
+    exclude : int, default=4
+        Pixels around the peak (z and y) that do not count as a next best peak.
 
     Returns
     -------
-    noise, scaler : numpy.ndarray
-        float32 background and multiplier, shape (Z, Y) of the registration volume;
-        noise is NaN where there is no map.
-
-    Raises
-    ------
-    ValueError
-        If ``corrections_layer`` is above ``layer``, the map shape does not match the
-        crop at ``corrections_layer``.
+    t : numpy.ndarray or None
+        ``(dz, dy)`` in pixels of the slabs; None if there is no clear peak.
+    info : dict
+        ``orientation``, ``matches`` (slabs), ``inliers`` (slabs that peak at the
+        same place), ``rms_px`` (their spread in y), ``ncc`` (peak of the mean map).
     """
-    if corrections_layer > layer:
-        raise ValueError(
-            f"corrections_layer {corrections_layer} is coarser than "
-            f"the registration layer {layer}"
+    fail = {"orientation": orientation, "matches": 0, "inliers": 0}
+    nz = a_slabs[0].shape[0]
+    dzm = int(max(1, min(dz_max, (nz - 24) // 2)))
+    tw = int(max(8, min(template, width)))
+    maps, shift, tcol = [], 0.0, 0
+    for a, b in zip(a_slabs, b_slabs):
+        wa, wb, shift = overlap_windows(_prep_ncc(a), _prep_ncc(b), width, orientation)
+        tcol = 0 if orientation == "fwd" else width - tw
+        maps.append(match_template(wa, wb[dzm : nz - dzm, tcol : tcol + tw]))
+    ys = np.arange(maps[0].shape[1]) - tcol + shift
+    ok = np.ones(ys.shape, bool)
+    if y_bounds is not None:
+        ok = (ys >= y_bounds[0]) & (ys <= y_bounds[1])
+    if not ok.any():
+        return None, {**fail, "reason": "no y offset inside the allowed range"}
+    mean = np.mean(maps, axis=0)
+    masked = np.where(ok[None, :], mean, -1.0)
+    iz, iy = np.unravel_index(masked.argmax(), masked.shape)
+    peak = float(masked[iz, iy])
+    zz, yy = np.mgrid[: mean.shape[0], : mean.shape[1]]
+    far = (np.abs(zz - iz) > exclude) | (np.abs(yy - iy) > exclude)
+    other = float(np.where(far & ok[None, :], mean, -1.0).max())
+    votes = []
+    for r in maps:
+        jz, jy = np.unravel_index(np.where(ok[None, :], r, -1.0).argmax(), r.shape)
+        if abs(jz - iz) <= 3 and abs(jy - iy) <= 3:
+            votes.append(float(jy))
+    info = {
+        "orientation": orientation,
+        "matches": len(maps),
+        "inliers": len(votes),
+        "rms_px": float(np.std(votes)) if votes else float("nan"),
+        "ncc": peak,
+    }
+    enough = len(votes) >= max(2, (len(maps) + 1) // 2)
+    if not enough or peak < 0.15 or peak < peak_ratio * other:
+        reason = (
+            f"no clear peak (ncc {peak:.2f}, next best {other:.2f}, "
+            f"{len(votes)}/{len(maps)} slabs agree)"
         )
-    noise, scaler = load_corrections(str(corrections_dir), channel)
+        return None, {**info, "reason": reason}
 
-    # 1. maps -> the raw chunk's frame at corrections_layer (unflipped, uncropped)
-    c_scale = 2**corrections_layer
-    raw_zc, raw_yc, _ = open_tile_array(path, corrections_layer).shape
-    if corrections_crop not in ("stitchingCrop", "splitCrop"):
-        raise ValueError(
-            "corrections_crop must be 'stitchingCrop' or 'splitCrop', "
-            f"got {corrections_crop!r}"
-        )
-    z0, z1, t0, t1 = get_crop(
-        params, camera_numb, slice_numb, channel, kind=corrections_crop, include_z=True
-    )
-    t0, t1 = t0 // c_scale, min(t1 // c_scale, raw_yc)
-    zc0, zc1 = (
-        (0, raw_zc)
-        if z0 is None or z1 is None
-        else (max(z0 // c_scale, 0), min(z1 // c_scale, raw_zc))
-    )
-    if scaler.shape != (zc1 - zc0, t1 - t0):
-        raise ValueError(
-            f"corrections for channel {channel} have shape {scaler.shape} but "
-            f"the {corrections_crop} at layer {corrections_layer} is (Z, Y)="
-            f"({zc1 - zc0}, {t1 - t0}); pass the layer create_corrections was "
-            "run at as corrections_layer"
-        )
-    flip = get_vertical_flip(params, camera_numb)
-    frames = []
-    for m in (noise, scaler):
-        frame = np.full((raw_zc, raw_yc), np.nan, dtype=np.float32)
-        # the crop is flipped after cutting
-        frame[zc0:zc1, t0:t1] = m[::-1] if flip else m
-        frames.append(_block_mean(frame, 2 ** (layer - corrections_layer)))
+    def vertex(m1: float, m0: float, p1: float) -> float:
+        den = m1 - 2 * m0 + p1
+        return 0.0 if den >= 0 else float(np.clip(0.5 * (m1 - p1) / den, -0.5, 0.5))
 
-    # 2. cut to the registration volume: splitCrop (y rows, and z planes if the
-    #    split is along z), flipped
-    raw_z, raw_y, _ = open_tile_array(path, layer).shape
-    scale = 2**layer
-    sz0, sz1, s0, s1 = get_crop(
-        params, camera_numb, slice_numb, channel, kind="splitCrop", include_z=True
-    )
-    s0, s1 = s0 // scale, min(s1 // scale, raw_y)
-    sz0, sz1 = (
-        (0, raw_z)
-        if sz0 is None or sz1 is None
-        else (max(sz0 // scale, 0), min(sz1 // scale, raw_z))
-    )
-    out = []
-    for frame in frames:
-        full = np.full((raw_z, raw_y), np.nan, dtype=np.float32)
-        nz_, ny_ = min(raw_z, frame.shape[0]), min(raw_y, frame.shape[1])
-        full[:nz_, :ny_] = frame[:nz_, :ny_]
-        vol = full[sz0:sz1, s0:s1]
-        out.append(vol[::-1] if flip else vol)
-    noise_reg, scaler_reg = out
-    covered = float(np.isfinite(scaler_reg).mean())
-    scaler_reg = np.where(np.isfinite(scaler_reg), scaler_reg, 1.0).astype(np.float32)
-    print(
-        f"  {Path(path).name}: correction maps cover {covered:.0%} of the "
-        "registration volume (other rows: own background, no scaling)"
-    )
-    return noise_reg, scaler_reg
+    dz_sub = dy_sub = 0.0
+    if 0 < iz < mean.shape[0] - 1:
+        dz_sub = vertex(mean[iz - 1, iy], mean[iz, iy], mean[iz + 1, iy])
+    if 0 < iy < mean.shape[1] - 1:
+        dy_sub = vertex(mean[iz, iy - 1], mean[iz, iy], mean[iz, iy + 1])
+    t = np.array([iz + dz_sub - dzm, ys[iy] + dy_sub])
+    return t, info
 
 
-def register_two_chunks(
-    chunk_a: PathLike,
-    chunk_b: PathLike,
-    channel: str,
-    slice_numb: int,
-    camera_numb: int,
-    yaml_path: PathLike,
-    overlap: float,
-    layer: int = 1,
-    background_length: int = 400,
-    subtract_background: bool = True,
-    smooth_sigma: float = 1.0,
-    corrections_dir: Optional[PathLike] = None,
-    corrections_layer: int = 0,
-    z_trim_end: float = 0,
-    z_trim_start: float = 0,
-    overlap_factor: float = 1.5,
-    corrections_crop: str = "stitchingCrop",
-) -> Pair:
-    """Register chunk B against chunk A (translation in z and y only).
+def score_translation(
+    a_slabs: list[np.ndarray],
+    b_slabs: list[np.ndarray],
+    t: np.ndarray,
+    margin: int = 8,
+) -> float:
+    """Score ``p_A = p_B + t`` by the NCC of DoG images over the overlap.
 
     Parameters
     ----------
-    chunk_a, chunk_b : str or pathlib.Path
-        Raw chunk ``.ome.zarr`` folders; B follows A.
-    channel : str
-        Channel name, e.g. ``"594"``.
-    slice_numb : int
-        Physical slice number (selects the crop definitions).
-    camera_numb : int
-        Camera that recorded the channel (1 or 2).
-    yaml_path : str or pathlib.Path
-        Scan metadata YAML (crop definitions, channel layout).
-    overlap : float
-        Estimated y overlap of A's end and B's start, in full-resolution pixels.
-    layer : int, default=1
-        Pyramid level (0 = full resolution).
-    background_length : int, default=400
-        Trailing x columns for the row background (full-resolution pixels).
-    subtract_background : bool, default=True
-        Subtract that background before registering.
-    smooth_sigma : float, default=1.0
-        Gaussian sigma (in this level's pixels) applied before registering; 0 = off.
-    corrections_dir : str or pathlib.Path, optional
-        ``create_corrections`` folder; both chunks get ``(vol - noise).clip(0) *
-        scaler``, as in the stitch, instead of measuring the background again.
-    corrections_layer : int, default=0
-        Pyramid level ``create_corrections`` was run at.
-    z_trim_end, z_trim_start : float, default=0
-        z planes (full-resolution pixels) removed from the end / beginning of each
-        chunk before registering; the correction maps are cut the same way.
-    overlap_factor : float, default=1.5
-        The registered overlap is ``overlap * overlap_factor`` rows at each chunk's
-        end and start; use a factor above 1 if the true overlap may be larger.
-    corrections_crop : {"stitchingCrop", "splitCrop"}, default="stitchingCrop"
-        Crop the correction maps were made for.
+    a_slabs, b_slabs : list of numpy.ndarray
+        Held-out z-y slabs of chunk k and k + 1.
+    t : numpy.ndarray
+        ``(dz, dy)`` of chunk k + 1 in chunk k, in pixels.
+    margin : int, default=8
+        Pixels dropped at the border of the overlap.
 
     Returns
     -------
-    dz : float
-        z shift of B relative to A, in full-resolution pixels.
-    y_offset : float
-        y distance between the origins of A and B, in full-resolution pixels.
-    quality : float
-        Registration quality.
-
-    Raises
-    ------
-    FileNotFoundError
-        If a chunk folder does not exist.
-    ValueError
-        If ``overlap`` is not between 0 and the cropped chunk height.
+    float
+        Mean NCC over the slabs (NaN if the overlap is too small).
     """
-    channel = str(channel)
-    scale = 2**layer
+    vals = []
+    for a, b in zip(a_slabs, b_slabs):
+        da = dog_image(a)
+        db = ndi.shift(dog_image(b), t, order=1, cval=np.nan)  # db(p) = dogB(p - t)
+        h, w = a.shape
+        z0 = int(np.ceil(max(t[0], 0))) + margin
+        z1 = int(np.floor(h + min(t[0], 0))) - margin
+        y0 = int(np.ceil(max(t[1], 0))) + margin
+        y1 = int(np.floor(w + min(t[1], 0))) - margin
+        if z1 - z0 < 20 or y1 - y0 < 20:
+            vals.append(np.nan)
+            continue
+        a_, b_ = da[z0:z1, y0:y1], db[z0:z1, y0:y1]
+        ok = np.isfinite(b_)
+        vals.append(ncc(a_, b_, ok) if ok.sum() > 400 else np.nan)
+    return float(np.nanmean(vals)) if np.any(np.isfinite(vals)) else float("nan")
 
-    with open(yaml_path) as f:
-        params = yaml.safe_load(f)
 
-    print(
-        f"slice {slice_numb} channel {channel} camera {camera_numb} chunks "
-        f"{Path(chunk_a).name}->{Path(chunk_b).name} layer {layer}"
-    )
+def robust_average(
+    values: list[float], weights: list[float], min_tol: float
+) -> tuple[float, np.ndarray]:
+    """Weighted mean after dropping values far from the median.
 
-    vol_a = load_chunk(chunk_a, slice_numb, camera_numb, channel, layer, params)
-    vol_b = load_chunk(chunk_b, slice_numb, camera_numb, channel, layer, params)
-    trim_a = trim_b = 0  # planes removed from the end
-    start_a = start_b = 0  # planes removed from the beginning
-    if z_trim_start > 0:
-        start_a = z_trim_planes(z_trim_start, layer, vol_a.shape[0], "z_trim_start")
-        start_b = z_trim_planes(z_trim_start, layer, vol_b.shape[0], "z_trim_start")
-    if z_trim_end > 0:
-        trim_a = z_trim_planes(z_trim_end, layer, vol_a.shape[0])
-        trim_b = z_trim_planes(z_trim_end, layer, vol_b.shape[0])
-    if z_trim_start > 0 or z_trim_end > 0:
-        if start_a + trim_a >= vol_a.shape[0] or start_b + trim_b >= vol_b.shape[0]:
-            raise ValueError(
-                f"z_trim_start {z_trim_start:g} + z_trim_end "
-                f"{z_trim_end:g} full-res px remove every z plane at "
-                f"layer {layer}"
-            )
-        vol_a = vol_a[start_a : vol_a.shape[0] - trim_a]
-        vol_b = vol_b[start_b : vol_b.shape[0] - trim_b]
-        print(
-            f"  z trim (full-res px): first {z_trim_start:g} / last "
-            f"{z_trim_end:g}: first {start_a} and last {trim_a} z planes of each "
-            f"chunk are not used for registration (layer {layer})"
-        )
-    Za, sy, sx = vol_a.shape
-    if vol_b.shape != vol_a.shape:
-        print(f"WARNING: chunk shapes differ: {vol_a.shape} vs {vol_b.shape}")
-    # starting y offset = cropped chunk height - estimate * overlap_factor
-    if overlap_factor <= 0:
-        raise ValueError(f"overlap_factor must be positive, got {overlap_factor}")
-    if not 0 < overlap / scale < sy:
-        raise ValueError(
-            f"overlap {overlap:g} (full-res px) is outside the chunk "
-            f"(height {sy * scale} full-res px); it must be between "
-            "0 and the height"
-        )
-    exposed = overlap * overlap_factor
-    init_y = sy - exposed / scale
-    iy = int(round(init_y))
-    if iy < 1:
-        iy = 1
-        print(
-            f"  overlap x {overlap_factor:g} = {exposed:g} px is more than the "
-            f"chunk; using all but one row"
-        )
-    init_y_full = iy * scale
-    print(
-        f"estimated overlap {overlap:g} px full-res x {overlap_factor:g} = "
-        f"{exposed:g} px exposed -> starting y offset "
-        f"{init_y_full:g} px full-res ({iy} at this layer; chunk is "
-        f"{sy} rows tall at this layer), z = 0"
-    )
-    # nominal overlap: A's rows [iy, sy) and B's rows [0, sy - iy)
-    a_y0, b_rows = iy, min(vol_b.shape[1], sy - iy)
-    bg_len = max(1, background_length // scale)
-    nbytes = ((sy - a_y0) + b_rows) * Za * sx * 4
-    print(
-        f"A rows {a_y0}:{sy} (of {sy}), B rows 0:{b_rows}; "
-        f"reading {nbytes / 2**30:.2f} GiB of float32 (+ similar temporaries)"
-        + ("; consider a higher layer" if nbytes > 2**33 else "")
-    )
+    Parameters
+    ----------
+    values, weights : list of float
+        Values and their weights.
+    min_tol : float
+        Smallest distance from the median that is kept (pixels).
 
-    noise_a = scaler_a = noise_b = scaler_b = None
-    if corrections_dir is not None:
-        noise_a, scaler_a = registration_corrections(
-            chunk_a,
-            slice_numb,
-            camera_numb,
-            channel,
-            layer,
-            params,
-            corrections_dir,
-            corrections_layer,
-            corrections_crop,
-        )
-        noise_b, scaler_b = registration_corrections(
-            chunk_b,
-            slice_numb,
-            camera_numb,
-            channel,
-            layer,
-            params,
-            corrections_dir,
-            corrections_layer,
-            corrections_crop,
-        )
-        # the maps are laid out on the full (cropped, flipped) volume: cut them too
-        za = slice(start_a, start_a + vol_a.shape[0])
-        zb = slice(start_b, start_b + vol_b.shape[0])
-        noise_a, scaler_a = noise_a[za], scaler_a[za]
-        noise_b, scaler_b = noise_b[zb], scaler_b[zb]
+    Returns
+    -------
+    mean : float
+        Weighted mean of the kept values.
+    keep : numpy.ndarray
+        Boolean mask of the kept values (within ``max(3 MAD, min_tol)``).
+    """
+    v, w = np.asarray(values, float), np.asarray(weights, float)
+    med = np.median(v)
+    tol = max(3 * 1.4826 * np.median(np.abs(v - med)), min_tol)
+    keep = np.abs(v - med) <= tol
+    return float(np.average(v[keep], weights=w[keep])), keep
 
-    t0 = time.time()
-    sub_a = read_volume_rows(
-        vol_a,
-        a_y0,
-        sy,
-        0,
-        sx,
-        bg_len,
-        subtract_background,
-        scaler=scaler_a,
-        noise=noise_a,
-    )
-    sub_b = read_volume_rows(
-        vol_b,
-        0,
-        b_rows,
-        0,
-        sx,
-        bg_len,
-        subtract_background,
-        scaler=scaler_b,
-        noise=noise_b,
-    )
-    if smooth_sigma > 0:
-        from scipy.ndimage import gaussian_filter
 
-        sub_a = gaussian_filter(sub_a, smooth_sigma)
-        sub_b = gaussian_filter(sub_b, smooth_sigma)
-    print(f"read in {time.time() - t0:.1f}s: A {sub_a.shape}, B {sub_b.shape}")
-    residual, quality, info = register_volume_zy(sub_a, sub_b, a_y0, (0.0, iy))
-    del sub_a, sub_b
-    print(
-        f"unconstrained x shift (ignored): {info['unconstrained_x_shift_px']:+.3f} px"
-    )
+def _auto_pairs(
+    fractions: dict[int, float],
+    count: int,
+    min_tissue: float,
+    edge_margin: int,
+) -> list[int]:
+    """Pick the first chunk of the pairs (k, k + 1) with the most tissue.
 
-    dz, dy = residual
-    tot_y = iy + dy
+    A pair is as good as its worse chunk; the pairs are chosen as the CIDRE reference
+    tiles are (``choose_reference_tiles``).
 
-    return dz * scale, tot_y * scale, quality
+    Parameters
+    ----------
+    fractions : dict of int to float
+        Tissue-row fraction of every chunk of the camera.
+    count : int
+        Number of pairs.
+    min_tissue : float
+        Minimum tissue-row fraction of both chunks of an eligible pair.
+    edge_margin : int
+        Eligible pairs skipped at each end of the tissue run.
+
+    Returns
+    -------
+    list of int
+        Sorted first chunk numbers.
+    """
+    pair_fraction = {
+        k: min(f, fractions[k + 1]) for k, f in fractions.items() if k + 1 in fractions
+    }
+    if not pair_fraction:
+        raise ValueError("the camera has fewer than two chunks")
+    return choose_reference_tiles(pair_fraction, count, min_tissue, edge_margin)
 
 
 register_chunks = cyclopts.App(name="register_chunks", help_format="markdown")
@@ -502,171 +359,554 @@ lsm.command(register_chunks)
 
 
 @register_chunks.default
-@autoconfig
-def register_chunks(
-    chunks: list[str],
+def register_chunks_cmd(
+    input_path: str,
     *,
-    channel: str,
-    slice_numb: int,
-    camera_numb: int,
     yaml_path: str,
-    overlap: float,
+    slice_number: int,
+    channels: list[str],
     out: str,
-    layer: int = 1,
-    background_length: int = 400,
-    subtract_background: bool = True,
-    smooth_sigma: float = 1.0,
+    overlap_cam1: float,
+    overlap_cam2: float,
+    overlap_factor: float = 1.2,
+    chunk_numbers: Optional[list[int]] = None,
+    n_pairs: int = 5,
+    all_pairs: bool = False,
+    min_tissue_fraction: float = 0.85,
+    edge_margin: int = 3,
+    auto_scan_layer: int = 3,
+    background_length: int = 200,
+    zy_threshold_multiplier: float = 1.1,
+    layer: int = 0,
+    orientation: str = "auto",
+    x_min: Optional[float] = None,
+    x_max: Optional[float] = None,
+    n_slabs: int = 64,
+    slab_thickness: int = 16,
+    z_trim_start: float = 15,
+    z_trim_end: float = 15,
+    epsilon: float = 3.0,
+    iterations: int = 5000,
+    min_inliers: int = 10,
+    dz_sign: int = 1,
+    y_tolerance: float = 1.0,
+    remove_static: int = 0,
+    y_extent: str = "stitchingCrop",
+    pair_method: str = "sift",
+    ncc_template: float = 200,
+    ncc_dz_max: float = 100,
+    ncc_n_slabs: int = 5,
+    ncc_slab_thickness: int = 1024,
+    ncc_peak_ratio: float = 1.25,
+    ncc_peak_exclude: int = 4,
+    debug_dir: Optional[str] = None,
     force: bool = False,
-    corrections_dir: Optional[str] = None,
-    corrections_layer: int = 0,
-    z_trim_end: float = 0,
-    z_trim_start: float = 0,
-    overlap_factor: float = 1.5,
-    corrections_crop: str = "stitchingCrop",
 ) -> None:
-    """Register every pair of consecutive chunks and average by registration quality.
-
-    Registration is still in development and does not work yet.
-
-    Each pair gives ``(dz, y_offset, quality)`` in full-resolution pixels (see
-    ``register_two_chunks``). The YAML holds the quality-weighted averages, the mean
-    quality and every pair's values and weight. Pairs with NaN or non-positive quality
-    get no weight; if no pair has positive quality the plain average is used.
+    """Register consecutive chunks of every channel with SIFT; one YAML per channel.
 
     Parameters
     ----------
-    chunks : list of str
-        Raw chunk ``.ome.zarr`` paths in acquisition order; at least two.
-    channel : str
-        Channel name, e.g. ``"594"``.
-    slice_numb : int
-        Physical slice number (selects the crop definitions).
-    camera_numb : int
-        Camera that recorded the channel (1 or 2).
+    input_path : str
+        Slice folder with the raw ``*.ome.zarr`` chunks of both cameras.
     yaml_path : str
-        Scan metadata YAML (crop definitions, channel layout).
-    overlap : float
-        Estimated y overlap of consecutive chunks, in full-resolution pixels.
+        Scan metadata YAML.
+    slice_number : int
+        Physical slice number.
+    channels : list of str
+        Channels to register.
     out : str
-        Path of the YAML file to write.
-    layer : int, default=1
-        Pyramid level (0 = full resolution).
-    background_length : int, default=400
-        Trailing x columns for the row background (full-resolution pixels).
-    subtract_background : bool, default=True
-        Subtract that background before registering.
-    smooth_sigma : float, default=1.0
-        Gaussian sigma (in this level's pixels) applied before registering; 0 = off.
+        Output path containing ``{channel}``, e.g. ``reg/slice036_{channel}.yaml``.
+    overlap_cam1, overlap_cam2 : float
+        Estimated y overlap of consecutive chunks of each camera, in full-resolution
+        pixels.
+    overlap_factor : float, default=1.2
+        The windows are ``overlap * overlap_factor`` rows wide.
+    chunk_numbers : list of int, optional
+        First chunk of each pair (k is registered with k + 1). If not given, the
+        ``n_pairs`` pairs with the most tissue are used.
+    all_pairs : bool, default=False
+        Register every consecutive pair of chunks (no tissue selection) and write
+        ``chunk_positions``, each chunk's own position, for
+        ``stitch_chunks --per_chunk_registration``. A pair that fails, or whose held-out
+        score is worse than the nominal one, gets the weighted average instead.
+    n_pairs : int, default=5
+        Pairs picked automatically (spread over the tissue-rich middle).
+    min_tissue_fraction : float, default=0.85
+        Minimum fraction of a chunk's rows in tissue (both chunks of a pair).
+    edge_margin : int, default=3
+        Eligible pairs skipped at each end of the tissue run.
+    auto_scan_layer : int, default=3
+        Pyramid level scanned for tissue.
+    background_length : int, default=200
+        Trailing x columns (full-resolution pixels) used for the noise floor.
+    zy_threshold_multiplier : float, default=1.1
+        Tissue signal threshold multiplier.
+    layer : int, default=0
+        Pyramid level of the registration (0 = full resolution).
+    orientation : {"auto", "fwd", "rev"}, default="auto"
+        ``fwd``: the end of chunk k overlaps the start of chunk k + 1. ``auto`` tries
+        both and keeps the one with more inliers.
+    x_min, x_max : float, optional
+        x range of the slabs in full-resolution planes (``x_max`` exclusive); default
+        the whole chunk.
+    n_slabs : int, default=64
+        Slabs along x; even ones are fit, odd ones held out.
+    slab_thickness : int, default=16
+        x planes (of ``layer``) max-projected into one slab.
+    z_trim_start, z_trim_end : float, default=15
+        z planes (full-resolution pixels) ignored at the start / end of each chunk
+        (after the split crop and the flip).
+    epsilon : float, default=3.0
+        RANSAC inlier distance in pixels (at most 3 is used).
+    iterations : int, default=5000
+        RANSAC iterations.
+    min_inliers : int, default=10
+        Fewest inliers accepted for a pair.
+    dz_sign : {1, -1}, default=1
+        Sign ``dz`` is written with.
+    y_tolerance : float, default=1.0
+        Allowed deviation of a chunk's y offset from the nominal one (chunk height
+        minus the overlap estimate), as a fraction of the overlap estimate; so the
+        true overlap may be 0 to 2 x the estimate. Matches outside are dropped, which
+        keeps static structure (the same pixel in every chunk) from winning. A
+        negative orientation (``rev``) is allowed the mirrored range. 0 or less turns
+        it off.
+    y_extent : str, default="stitchingCrop"
+        Lateral (y) range registered: the ``stitchingCrop`` (what ends up in the stitch)
+        or the whole ``splitCrop`` width. The chunks overlap by their width minus the
+        strip step, so the wider ``splitCrop`` has more overlap to match; the overlap
+        estimates must be given for the range used.
+    remove_static : int, default=0
+        If > 0, a fixed pattern is estimated as the median (per pixel of the sensor)
+        of the slabs of this many chunks spread over the slice, and subtracted from
+        every slab before SIFT. Use it when
+        SIFT locks on structure that sits at the same pixel in every chunk (the y
+        offset comes out near 0).
+    pair_method : {"sift", "ncc"}, default="sift"
+        How a pair is registered. ``ncc`` slides a strip of chunk k + 1 over chunk k
+        with a normalised cross-correlation (``ncc_pair``); it works on a few thick
+        slabs (``ncc_n_slabs`` of ``ncc_slab_thickness`` planes) instead of
+        ``n_slabs`` of ``slab_thickness``, and does not use ``epsilon``,
+        ``iterations`` or ``min_inliers``.
+    ncc_template : float, default=200
+        Width of the strip (full-resolution pixels), inside the true overlap.
+    ncc_dz_max : float, default=100
+        Largest |dz| searched (full-resolution pixels).
+    ncc_n_slabs : int, default=5
+        Slabs along x for ``pair_method="ncc"``.
+    ncc_slab_thickness : int, default=1024
+        x planes (full resolution) per slab for ``pair_method="ncc"``.
+    ncc_peak_ratio : float, default=1.25
+        ncc: the correlation peak must beat the next best peak by this factor.
+        Lower it (e.g. 1.1) if pairs fail with most slabs agreeing.
+    ncc_peak_exclude : int, default=4
+        ncc: pixels around the peak (at the registration layer) that are not
+        counted as a next best peak; raise it for a broad peak.
+    debug_dir : str, optional
+        Folder to write the overlap windows of failed pairs to (PNG, the first slab,
+        both orientations), to look at what is being matched.
     force : bool, default=False
-        Recompute even if ``out`` already exists.
-    corrections_dir : str, optional
-        ``create_corrections`` folder (same ``layer``); the chunks are corrected with
-        its maps, ``(vol - noise).clip(0) * scaler``, before registering.
-    corrections_layer : int, default=0
-        Pyramid level ``create_corrections`` was run at (not above ``layer``).
-    z_trim_end, z_trim_start : float, default=0
-        z planes (full-resolution pixels) removed from the end / beginning of every
-        chunk before registering; the stitch and the registered ``dz`` are unaffected.
-    overlap_factor : float, default=1.5
-        The registered overlap is ``overlap * overlap_factor`` rows; use a factor
-        above 1 if the true overlap may be larger than the estimate.
-    corrections_crop : {"stitchingCrop", "splitCrop"}, default="stitchingCrop"
-        Crop the maps were made for (``splitCrop`` with channel registration).
+        Recompute files that already exist.
 
     Raises
     ------
     ValueError
-        If fewer than two chunks are given, or ``overlap`` is outside the chunk.
-    FileNotFoundError
-        If a chunk folder does not exist.
+        If ``out`` has no ``{channel}``, ``orientation`` or ``dz_sign`` is invalid,
+        no pair has enough tissue, or a chunk is missing.
+    RuntimeError
+        If SIFT registers no pair of a channel.
     """
-    out_path = Path(out)
-    if out_path.exists() and not force:
-        print(f"{out_path} already exists, skipping (force=True to recompute)")
-        return
-    chunks = list(chunks)
-    if len(chunks) < 2:
-        raise ValueError("need at least two chunk paths")
+    if "{channel}" not in out:
+        raise ValueError("out must contain {channel}")
+    if orientation not in ("auto", "fwd", "rev"):
+        raise ValueError(f"orientation must be auto, fwd or rev, got {orientation!r}")
+    if dz_sign not in (1, -1):
+        raise ValueError("dz_sign must be 1 or -1")
+    if pair_method not in ("sift", "ncc"):
+        raise ValueError(f"pair_method must be sift or ncc, got {pair_method!r}")
+    channels = [str(c) for c in channels]
+    with open(yaml_path) as fh:
+        params = yaml.safe_load(fh)
+    todo = [c for c in channels if force or not Path(out.format(channel=c)).exists()]
+    for c in channels:
+        if c not in todo:
+            print(f"{out.format(channel=c)} already exists, skipping (force=True)")
+    overlap = {1: overlap_cam1, 2: overlap_cam2}
+    f = 2**layer
 
-    pairs: list[Pair] = []
-    for i, (a, b) in enumerate(zip(chunks[:-1], chunks[1:])):
-        print(
-            f"=== pair {i + 1}/{len(chunks) - 1}: {Path(a).name} -> {Path(b).name} ==="
+    for cam in (1, 2):
+        cam_channels = [c for c in todo if _camera_of(params, c) == cam]
+        if not cam_channels:
+            continue
+        chunks = _chunks_by_number(input_path, cam)
+        report = os.path.join(
+            os.path.dirname(out.format(channel=cam_channels[0])) or ".",
+            f"slice{int(slice_number):03d}_chunk_pairs_camera{cam}.yaml",
         )
-        res = register_two_chunks(
-            a,
-            b,
-            channel,
-            slice_numb,
-            camera_numb,
-            yaml_path,
-            overlap,
-            layer=layer,
-            background_length=background_length,
-            subtract_background=subtract_background,
-            smooth_sigma=smooth_sigma,
-            corrections_dir=corrections_dir,
-            corrections_layer=corrections_layer,
-            z_trim_end=z_trim_end,
-            z_trim_start=z_trim_start,
-            overlap_factor=overlap_factor,
-            corrections_crop=corrections_crop,
-        )
-        pairs.append((float(res[0]), float(res[1]), float(res[2])))
+        if chunk_numbers:
+            firsts = sorted(chunk_numbers)
+        elif all_pairs:
+            firsts = sorted(k for k in chunks if k + 1 in chunks)
+        else:
+            print(f"=== camera {cam}: scanning chunks for tissue ===")
+            fractions = tissue_fractions(
+                input_path, params, slice_number, cam_channels, auto_scan_layer,
+                background_length, zy_threshold_multiplier,
+            )  # fmt: skip
+            firsts = _auto_pairs(fractions, n_pairs, min_tissue_fraction, edge_margin)
+            os.makedirs(os.path.dirname(report) or ".", exist_ok=True)
+            write_yaml(
+                report,
+                {
+                    "first_chunks": firsts,
+                    "min_tissue": min_tissue_fraction,
+                    "edge_margin": edge_margin,
+                    "tissue_fraction": {
+                        int(k): round(v, 3) for k, v in fractions.items()
+                    },
+                },
+            )
+        print(f"=== camera {cam}: chunk pairs {[(k, k + 1) for k in firsts]} ===")
+        missing = [k for k in firsts if k not in chunks or k + 1 not in chunks]
+        if missing:
+            raise ValueError(f"camera {cam} has no chunk k or k + 1 for k in {missing}")
+        for channel in cam_channels:
+            _register_channel(
+                channel, cam, firsts, chunks, params, slice_number, overlap[cam],
+                overlap_factor, layer, orientation, x_min, x_max, n_slabs,
+                slab_thickness, z_trim_start, z_trim_end, epsilon, iterations,
+                min_inliers, dz_sign, Path(out.format(channel=channel)), f,
+                None if debug_dir is None else Path(debug_dir), y_tolerance,
+                remove_static, y_extent, pair_method, ncc_template, ncc_dz_max,
+                ncc_n_slabs, ncc_slab_thickness, ncc_peak_ratio, ncc_peak_exclude,
+            )  # fmt: skip
 
-    avg = average_pairs(pairs)
-    w = avg["weights"]
-    mean_dz, mean_y, mean_q = avg["dz"], avg["y_offset"], avg["mean_quality"]
-    for i, (d, yy, qq) in enumerate(pairs):
+
+def _chunk_positions(
+    pairs: list[dict[str, Any]],
+    firsts: List[int],
+    y_mean: float,
+    dz_mean: float,
+    dz_sign: int,
+) -> list[dict[str, Any]]:
+    """Cumulative (y, dz) of every chunk from its own pair, else the average.
+
+    Parameters
+    ----------
+    pairs : list of dict
+        Pair results (``status``, ``y_offset``, ``dz``, scores).
+    firsts : list of int
+        First chunk of each consecutive pair.
+    y_mean, dz_mean : float
+        Weighted averages (``dz_mean`` as written), used for pairs not trusted.
+    dz_sign : int
+        Sign applied to ``dz`` when it is written.
+
+    Returns
+    -------
+    list of dict
+        ``{"chunk", "y", "dz", "own"}`` for chunks ``firsts[0]`` to
+        ``firsts[-1] + 1``; ``own`` is False where the average was used.
+    """
+    by_first = {p["chunk_a"]: p for p in pairs}
+    y, z = 0.0, 0.0
+    out = [{"chunk": int(firsts[0]), "y": 0.0, "dz": 0.0, "own": True}]
+    for k in firsts:
+        p = by_first[k]
+        own = (
+            p["status"] == "OK"
+            and p["y_offset"] > 0
+            and p["heldout_ncc"] >= p["nominal_ncc"]
+        )
+        y += p["y_offset"] if own else y_mean
+        z += dz_sign * p["dz"] if own else dz_mean
+        out.append({"chunk": int(k + 1), "y": float(y), "dz": float(z), "own": own})
+    n_avg = sum(not e["own"] for e in out[1:])
+    print(
+        f"  per-chunk positions: {len(out) - 1 - n_avg} own, {n_avg} from the average"
+    )
+    return out
+
+
+def _static_pattern(
+    channel: str,
+    cam: int,
+    chunks: dict[int, str],
+    params: dict,
+    slice_number: int,
+    layer: int,
+    x_planes: list[tuple[int, int]],
+    count: int,
+) -> list[np.ndarray]:
+    """Median of the slabs of ``count`` chunks spread over the slice, per sensor pixel.
+
+    Chunks differ in tissue and share the pattern that sits at the same sensor
+    pixel.
+
+    Returns
+    -------
+    list of numpy.ndarray
+        One z-y pattern per slab.
+    """
+    numbers = sorted(chunks)
+    # the first and last chunk are often short or partly empty: spread over the rest
+    inner = numbers[1:-1] if len(numbers) > 4 else numbers
+    picks = sorted(
+        {inner[i] for i in np.linspace(0, len(inner) - 1, count).round().astype(int)}
+    )
+    loaded = []
+    for n in picks:
+        print(f"  fixed pattern: reading chunk {n}", flush=True)
+        try:
+            slabs = load_slabs(
+                chunks[n], cam, channel, slice_number, params, layer, x_planes
+            )
+        except ValueError as err:  # e.g. a short end chunk without the later slabs
+            print(f"  fixed pattern: chunk {n} skipped ({err})", flush=True)
+            continue
+        loaded.append(slabs)
+    if len(loaded) < 3:
+        raise RuntimeError(
+            f"fixed pattern: only {len(loaded)} chunk(s) could be read; need 3"
+        )
+    patterns = []
+    for i in range(len(x_planes)):
+        stack = np.stack([slabs[i] for slabs in loaded]).astype(np.float32)
+        with np.errstate(all="ignore"):
+            med = np.nanmedian(stack, axis=0)
+        patterns.append(np.nan_to_num(med).astype(np.float32))
+    print(f"  fixed pattern: median of chunks {picks}")
+    return patterns
+
+
+def _dump_windows(
+    folder: Path, channel: str, k: int, a: np.ndarray, b: np.ndarray, width: int
+) -> None:
+    """Write both orientations' overlap windows of one slab as a PNG (a | b)."""
+    from skimage.io import imsave
+
+    def img(x: np.ndarray) -> np.ndarray:
+        lo, hi = np.percentile(x, [0.5, 99.8])
+        return (255 * np.clip((x - lo) / max(hi - lo, 1e-6), 0, 1)).astype(np.uint8)
+
+    folder.mkdir(parents=True, exist_ok=True)
+    for ori in ("fwd", "rev"):
+        wa, wb, _ = overlap_windows(a, b, width, ori)
+        gap = np.full((wa.shape[0], 8), 255, np.uint8)
+        imsave(
+            folder / f"{channel}_pair{k:03d}_{ori}.png",
+            np.hstack([img(wa), gap, img(wb)]),
+            check_contrast=False,
+        )
+
+
+def _register_channel(
+    channel: str,
+    cam: int,
+    firsts: List[int],
+    chunks: dict[int, str],
+    params: dict,
+    slice_number: int,
+    overlap: float,
+    overlap_factor: float,
+    layer: int,
+    orientation: str,
+    x_min: Optional[float],
+    x_max: Optional[float],
+    n_slabs: int,
+    slab_thickness: int,
+    z_trim_start: float,
+    z_trim_end: float,
+    epsilon: float,
+    iterations: int,
+    min_inliers: int,
+    dz_sign: int,
+    target: Path,
+    f: int,
+    debug_dir: Optional[Path] = None,
+    y_tolerance: float = 0.0,
+    remove_static: int = 0,
+    y_extent: str = "stitchingCrop",
+    pair_method: str = "sift",
+    ncc_template: float = 200,
+    ncc_dz_max: float = 100,
+    ncc_n_slabs: int = 5,
+    ncc_slab_thickness: int = 1024,
+    ncc_peak_ratio: float = 1.25,
+    ncc_peak_exclude: int = 4,
+) -> None:
+    """Register the chunk pairs of one channel and write its YAML (see the command)."""
+    print(f"=== channel {channel} (camera {cam}) ===")
+    nx = open_tile_array(chunks[firsts[0]], layer).shape[2]
+    use_ncc = pair_method == "ncc"
+    if use_ncc:
+        x_planes = slab_x_planes(
+            nx, layer, x_min, x_max, ncc_n_slabs, max(1, int(ncc_slab_thickness // f))
+        )
+    else:
+        x_planes = slab_x_planes(nx, layer, x_min, x_max, n_slabs, slab_thickness)
+    cache: dict[int, list[np.ndarray]] = {}
+    static = None
+    if remove_static > 0:
+        static = _static_pattern(
+            channel, cam, chunks, params, slice_number, layer, x_planes, remove_static
+        )
+
+    def region(n: int) -> list[np.ndarray]:
+        if n not in cache:
+            slabs = load_slabs(
+                chunks[n], cam, channel, slice_number, params, layer, x_planes
+            )
+            if static is not None:
+                slabs = [np.maximum(sl - st, 0) for sl, st in zip(slabs, static)]
+            shape = slabs[0].shape
+            z0, z1, y0, y1 = _region(
+                params, slice_number, [channel], shape, layer, z_trim_start,
+                z_trim_end,
+            )  # fmt: skip
+            if y_extent == "splitCrop":
+                y0, y1 = 0, shape[1]
+            cache[n] = [s[z0:z1, y0:y1] for s in slabs]
+        return cache[n]
+
+    pairs: list[dict[str, Any]] = []
+    for k in firsts:
+        for stale in [n for n in cache if n not in (k, k + 1)]:
+            del cache[stale]
+        a_all, b_all = region(k), region(k + 1)
+        height = a_all[0].shape[1]
+        width = min(height, int(round(overlap * overlap_factor / f)))
+        if k == firsts[0]:
+            print(
+                f"  chunk size (z, y) {a_all[0].shape} at layer {layer}; window "
+                f"{width} rows; nominal y_offset {height - overlap / f:.0f} "
+                f"(= height - overlap {overlap / f:.0f})",
+                flush=True,
+            )
+        a_fit, b_fit = (a_all, b_all) if use_ncc else (a_all[0::2], b_all[0::2])
+        a_ev, b_ev = (a_all, b_all) if use_ncc else (a_all[1::2], b_all[1::2])
+        best: tuple[Optional[np.ndarray], dict[str, Any]] = (None, {})
+        tried: list[str] = []
+        for ori in ("fwd", "rev") if orientation == "auto" else (orientation,):
+            y_bounds = None
+            if y_tolerance > 0:
+                nominal_y = (height - overlap / f) * (1 if ori == "fwd" else -1)
+                tol = y_tolerance * overlap / f
+                y_bounds = (nominal_y - tol, nominal_y + tol)
+            if use_ncc:
+                t, info = ncc_pair(
+                    a_fit, b_fit, width, ori, max(8, int(round(ncc_template / f))),
+                    int(round(ncc_dz_max / f)), y_bounds, ncc_peak_ratio,
+                    int(ncc_peak_exclude),
+                )  # fmt: skip
+            else:
+                t, info = sift_pair(
+                    a_fit, b_fit, width, ori, epsilon, iterations, min_inliers, y_bounds
+                )
+            tried.append(f"{ori}: {info.get('reason', 'ok')}")
+            if t is not None and (
+                best[0] is None
+                or (info["inliers"], info.get("ncc", 0))
+                > (best[1]["inliers"], best[1].get("ncc", 0))
+            ):
+                best = (t, info)
+            elif best[0] is None:
+                best = (None, info)
+        t, info = best
+        nominal = np.array([0.0, height - overlap / f])
+        entry: dict[str, Any] = {
+            "chunk_a": int(k),
+            "chunk_b": int(k + 1),
+            "status": "OK" if t is not None else "FAILED",
+            "info": info,
+            "nominal_ncc": score_translation(a_ev, b_ev, nominal),
+        }
+        if t is not None:
+            entry.update(
+                dz=float(t[0] * f),
+                y_offset=float(t[1] * f),
+                heldout_ncc=score_translation(a_ev, b_ev, t),
+            )
+            print(
+                f"  {k:3d} -> {k + 1:3d} [{info['orientation']}] dz {entry['dz']:+8.2f}"
+                f"  y_offset {entry['y_offset']:8.2f}  ({info['inliers']}/"
+                f"{info['matches']} inliers, rms {info['rms_px']:.2f} px)  held-out "
+                f"ncc {entry['heldout_ncc']:.3f} (nominal {entry['nominal_ncc']:.3f})",
+                flush=True,
+            )
+        else:
+            print(f"  {k:3d} -> {k + 1:3d} FAILED: {'; '.join(tried)}")
+            if debug_dir is not None:
+                _dump_windows(debug_dir, channel, k, a_fit[0], b_fit[0], width)
+        pairs.append(entry)
+
+    ok = [p for p in pairs if p["status"] == "OK"]
+    if not ok:
+        raise RuntimeError(
+            f"channel {channel}: {pair_method} registered none of the pairs"
+        )
+    w = [p["info"]["inliers"] for p in ok]
+    y_mean, keep_y = robust_average([p["y_offset"] for p in ok], w, 2.0)
+    dz_mean, keep_z = robust_average([p["dz"] for p in ok], w, 1.0)
+    keep = keep_y & keep_z
+    used = [p for p, kp in zip(ok, keep) if kp]
+    quality = float(np.nanmean([p["heldout_ncc"] for p in used]))
+    if y_mean <= 0:
         print(
-            f"  pair {i + 1}: dz={d:+.3f}  y={yy:.3f}  quality={qq:.3f}  "
-            f"weight={w[i]:.2f}"
+            f"  WARNING: y_offset {y_mean:.2f} <= 0: chunk k + 1 lies at smaller y "
+            "than chunk k; stitch_chunks needs y_offset > 0"
         )
     print(
-        f"weighted average: dz={mean_dz:+.3f}, y offset={mean_y:.3f} px "
-        f"(full-res); mean quality {mean_q:.3f}"
+        f"  weighted average over {keep.sum()}/{len(ok)} pairs: y_offset "
+        f"{y_mean:.3f}, dz {dz_mean:.3f} (written {dz_sign * dz_mean:.3f}), "
+        f"mean held-out ncc {quality:.4f}"
     )
-
-    result: dict[str, Any] = {
-        "slice": int(slice_numb),
-        "channel": str(channel),
-        "camera": int(camera_numb),
-        "layer": int(layer),
-        "estimated_overlap_full_res": float(overlap),
-        "overlap_factor": float(overlap_factor),
-        "units": "full-resolution pixels",
-        "weighted_average": {
-            "dz": mean_dz,
-            "y_offset": mean_y,
-            "mean_quality": mean_q,
+    positions = None
+    if len(firsts) > 1 and list(firsts) == list(range(firsts[0], firsts[-1] + 1)):
+        positions = _chunk_positions(pairs, firsts, y_mean, dz_sign * dz_mean, dz_sign)
+    write_yaml(
+        target,
+        {
+            "slice": int(slice_number),
+            "channel": channel,
+            "camera": int(cam),
+            "layer": int(layer),
+            "units": "full-resolution pixels",
+            "convention": "(z, y) in chunk k+1 = (z + dz, y + y_offset) in chunk k, "
+            "split + flipped frames",
+            "weighted_average": {
+                "dz": float(dz_sign * dz_mean),
+                "y_offset": float(y_mean),
+                "mean_quality": quality,
+            },
+            **({"chunk_positions": positions} if positions else {}),
+            "pairs": [
+                {
+                    "chunk_a": p["chunk_a"],
+                    "chunk_b": p["chunk_b"],
+                    "status": p["status"],
+                    "dz": p.get("dz"),
+                    "y_offset": p.get("y_offset"),
+                    "inliers": p["info"].get("inliers", 0),
+                    "heldout_ncc": p.get("heldout_ncc"),
+                    "nominal_ncc": p["nominal_ncc"],
+                    "used": bool(p in used),
+                }
+                for p in pairs
+            ],
+            "settings": {
+                "method": pair_method,
+                "model": "translation",
+                "orientation": orientation,
+                "overlap": float(overlap),
+                "overlap_factor": float(overlap_factor),
+                "n_slabs": int(n_slabs),
+                "slab_thickness": int(slab_thickness),
+                "x_min": x_min,
+                "x_max": x_max,
+                "z_trim_start": float(z_trim_start),
+                "z_trim_end": float(z_trim_end),
+                "dz_sign": int(dz_sign),
+            },
         },
-        "pairs": [
-            {
-                "chunk_a": Path(a).name,
-                "chunk_b": Path(b).name,
-                "dz": float(d),
-                "y_offset": float(yy),
-                "quality": None if not np.isfinite(qq) else float(qq),
-                "weight": float(w[i]),
-            }
-            for i, ((a, b), (d, yy, qq)) in enumerate(
-                zip(zip(chunks[:-1], chunks[1:]), pairs)
-            )
-        ],
-        "settings": {
-            "background_length": int(background_length),
-            "subtract_background": bool(subtract_background),
-            "smooth_sigma": float(smooth_sigma),
-            "crop": "splitCrop",
-            "scaler_correction": corrections_dir is not None,
-            "corrections_dir": (
-                None if corrections_dir is None else str(corrections_dir)
-            ),
-            "corrections_layer": int(corrections_layer),
-            "z_trim_end": float(z_trim_end),
-            "z_trim_start": float(z_trim_start),
-        },
-        "chunks": [str(c) for c in chunks],
-    }
-    write_yaml(out_path, result)
-    print(f"wrote {out_path}")
+    )

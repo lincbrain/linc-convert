@@ -374,7 +374,7 @@ def project(
     zarr_dir: str,
     kinds: Sequence[str],
     group: str = "0",
-    memory_gb: int = 32,
+    memory_gb: Optional[int] = 32,
     z_start: int = 0,
     z_end: int = 0,
     fraction: float = 0.1,
@@ -393,7 +393,7 @@ def project(
         Projection kinds (see ``parse_kinds``).
     group : str, default="0"
         Array (pyramid level) to project.
-    memory_gb : int, default=32
+    memory_gb : int or None, default=32
         Memory limit of this process and its dask workers.
     z_start, z_end : int, default=0
         z planes left out at the beginning and the end.
@@ -588,7 +588,7 @@ def write_projections(
     out_dir: str,
     slice_number: int,
     channel: str,
-    memory_gb: int = 32,
+    memory_gb: Optional[int] = 32,
     z_start: int = 0,
     z_end: int = 0,
     kinds: Union[str, Sequence[str]] = ("max", "min"),
@@ -611,7 +611,7 @@ def write_projections(
         Slice number, used in the file names.
     channel : str
         Channel name, used in the file names.
-    memory_gb : int, default=32
+    memory_gb : int or None, default=32
         Memory limit of this process and its dask workers.
     z_start, z_end : int, default=0
         z planes of the stored array left out at the beginning and the end.

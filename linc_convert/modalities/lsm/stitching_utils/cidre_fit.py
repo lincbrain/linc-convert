@@ -119,8 +119,7 @@ def fit_cidre(
     frames: np.ndarray,
     dark: Optional[np.ndarray] = None,
     max_iterations: Optional[int] = None,
-    dark_source: str = "estimate",
-    curvature_axes: Sequence[int] = (0,),
+    curvature_axes: Sequence[int] = (0, 1),
     max_bad_fraction: float = 0.01,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Fit CIDRE to frames (n, z, y) and return the ``(noise, scaler)`` maps (z, y).
@@ -130,13 +129,11 @@ def fit_cidre(
     frames : numpy.ndarray
         Raw frames, shape (n, z, y), n >= 2.
     dark : numpy.ndarray, optional
-        Background map (z, y), used as ``noise`` if ``dark_source`` is
-        ``"noise_map"`` or CIDRE estimates no dark.
+        Background map (z, y), used as ``noise`` only if CIDRE estimates no dark
+        (zeros if not given).
     max_iterations : int, optional
         Iteration limit (the optix default if None).
-    dark_source : {"estimate", "noise_map"}, default="estimate"
-        Where ``noise`` comes from: CIDRE's own dark, or the measured ``dark`` map.
-    curvature_axes : sequence of int, default=(0,)
+    curvature_axes : sequence of int, default=(0, 1)
         Axes of the (z, y) frames whose second derivative the smoothness penalty
         uses. ``(0,)`` (z only) means no penalty across y, so the flat field may
         vary freely along y; ``(0, 1)`` is the usual Laplacian.
@@ -147,23 +144,17 @@ def fit_cidre(
     Returns
     -------
     noise, scaler : numpy.ndarray
-        float32, shape (z, y). ``scaler = mean(flat) / flat``.
+        float32, shape (z, y). ``noise`` is CIDRE's dark;
+        ``scaler = mean(flat) / flat``.
 
     Raises
     ------
     ValueError
-        If ``dark_source`` is unknown or needs a missing ``dark``, there are fewer
-        than 2 frames, or more than ``max_bad_fraction`` of the flat field is
-        non-positive.
+        If there are fewer than 2 frames, or more than ``max_bad_fraction`` of the
+        flat field is non-positive.
     ImportError
         If optix or torch is not installed.
     """
-    if dark_source not in ("estimate", "noise_map"):
-        raise ValueError(
-            f"dark_source must be 'estimate' or 'noise_map', got {dark_source!r}"
-        )
-    if dark_source == "noise_map" and dark is None:
-        raise ValueError("dark_source='noise_map' needs a dark map")
     if frames.ndim != 3 or frames.shape[0] < 2:
         raise ValueError(f"frames must be (n >= 2, z, y), got {frames.shape}")
     try:
@@ -184,7 +175,7 @@ def fit_cidre(
     noise = None
     if shading.dark is not None:
         noise = np.asarray(shading.dark.detach().cpu().numpy(), dtype=np.float64)
-    if noise is None or dark_source == "noise_map":
+    if noise is None:
         noise = np.zeros_like(flat) if dark is None else np.asarray(dark, np.float64)
     if noise.shape != flat.shape:
         noise = np.broadcast_to(noise, flat.shape)

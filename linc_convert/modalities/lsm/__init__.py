@@ -13,15 +13,12 @@ try:
         "strip",
         "stitch_strips",
         "create_corrections",
-        "cidre_corrections",
         "register_chunks",
-        "register_chunks_sift",
         "register_channels",
         "stitch_chunks",
     ]
 
     from . import (
-        cidre_corrections,
         cli,
         create_corrections,
         mosaic,
@@ -29,7 +26,6 @@ try:
         prd,
         register_channels,
         register_chunks,
-        register_chunks_sift,
         single_volume,
         spool,
         stitch_chunks,

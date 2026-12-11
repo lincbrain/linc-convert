@@ -156,34 +156,6 @@ def calibrate_tile(
     return noise_map, scaler_map
 
 
-def weighted_nanmedian(values: np.ndarray, weights: np.ndarray) -> np.ndarray:
-    """Weighted median along axis 0, ignoring NaN values and zero weights.
-
-    Parameters
-    ----------
-    values, weights : numpy.ndarray
-        Same shape (n, ...). A value that is NaN, or has a weight that is not a
-        positive finite number, does not count.
-
-    Returns
-    -------
-    numpy.ndarray
-        Shape ``values.shape[1:]``; NaN where nothing counts. The lower of the two
-        middle values is taken when the weights split exactly in half.
-    """
-    values = np.asarray(values, dtype=np.float64)
-    weights = np.asarray(weights, dtype=np.float64)
-    ok = np.isfinite(values) & np.isfinite(weights) & (weights > 0)
-    weights = np.where(ok, weights, 0.0)
-    order = np.argsort(np.where(ok, values, np.inf), axis=0)
-    sorted_values = np.take_along_axis(values, order, axis=0)
-    cumulative = np.cumsum(np.take_along_axis(weights, order, axis=0), axis=0)
-    total = cumulative[-1]
-    pick = (cumulative >= total / 2.0).argmax(axis=0)
-    median = np.take_along_axis(sorted_values, pick[None], axis=0)[0]
-    return np.where(total > 0, median, np.nan)
-
-
 def correction_paths(corrections_dir: str, channel: str) -> Dict[str, str]:
     """Locate the correction TIFFs of a channel.
 

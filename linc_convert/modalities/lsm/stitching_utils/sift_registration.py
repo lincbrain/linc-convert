@@ -18,7 +18,7 @@ MIN_POINTS = {
     "rigid": 2,
     "similarity": 2,
     "scale_translation": 2,
-    "scale_rotation": 3,
+    "scale_rotation_translation": 3,
     "affine": 3,
 }
 MODELS = tuple(MIN_POINTS)
@@ -100,7 +100,7 @@ def _umeyama(
     return matrix, md - matrix @ ms
 
 
-def _fit_scale_rotation(
+def _fit_scale_rotation_translation(
     src: np.ndarray, dst: np.ndarray, w: np.ndarray
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Fit ``A = R(theta) diag(s_z, s_y)`` (Gauss-Newton on centred points)."""
@@ -149,8 +149,8 @@ def fit(
         return _umeyama(src, dst, w, False)
     if model == "similarity":
         return _umeyama(src, dst, w, True)
-    if model == "scale_rotation":
-        return _fit_scale_rotation(src, dst, w)
+    if model == "scale_rotation_translation":
+        return _fit_scale_rotation_translation(src, dst, w)
     if model == "scale_translation":
         matrix, t = np.eye(2), np.zeros(2)
         for k in range(2):
@@ -173,8 +173,8 @@ def apply(matrix: np.ndarray, t: np.ndarray, points: np.ndarray) -> np.ndarray:
 def _fit_sample(
     model: str, src: np.ndarray, dst: np.ndarray
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Fast fit of a RANSAC sample (``scale_rotation``: affine projected on it)."""
-    if model != "scale_rotation":
+    """Fast fit of one RANSAC sample (scale_rotation_translation: projected affine)."""
+    if model != "scale_rotation_translation":
         return fit(model, src, dst)
     theta, sz, sy, _ = decompose(fit("affine", src, dst)[0])
     matrix = rotation(theta) @ np.diag([sz, sy])
@@ -235,7 +235,7 @@ def ransac(
 def sift_register(
     reference: Sequence[np.ndarray],
     moving: Sequence[np.ndarray],
-    model: str = "scale_rotation",
+    model: str = "scale_rotation_translation",
     epsilon: float = 5.0,
     iterations: int = 10000,
     min_inliers: int = 10,
@@ -252,7 +252,7 @@ def sift_register(
     ----------
     reference, moving : sequence of numpy.ndarray
         z-y slabs of the two channels, same shape per pair.
-    model : str, default="scale_rotation"
+    model : str, default="scale_rotation_translation"
         One of ``MODELS``.
     epsilon : float, default=5.0
         RANSAC inlier distance in pixels (at most 3 is used).

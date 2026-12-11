@@ -20,7 +20,7 @@ Usage::
 
     linc-convert lsm register_channels <slice dir> --yaml_path meta.yaml \
         --slice_number 131 --channels 594 --channels 660 --channels 561 \
-        --chunk_numbers 14 --x_min 7100 --x_max 42300 \
+        --reference_channel 488 --selected_chunks 14 \
         --out "registration/slice131_{channel}.yaml"
 """
 
@@ -35,8 +35,8 @@ import yaml
 
 from linc_convert.modalities.lsm.cli import lsm
 from linc_convert.modalities.lsm.create_corrections import _level_settings
-from linc_convert.modalities.lsm.register_chunks import chunk_number
 from linc_convert.modalities.lsm.stitching_utils.io import (
+    chunk_number,
     crop_and_flip,
     discover_tile_paths,
     open_tile_array,
@@ -112,9 +112,7 @@ def load_slabs(
     crop = get_crop(
         params, camera, slice_number, channel, kind="splitCrop", include_z=True
     )
-    vol = crop_and_flip(
-        arr, crop, get_vertical_flip(params, camera), layer, path
-    )
+    vol = crop_and_flip(arr, crop, get_vertical_flip(params, camera), layer)
     slabs = [vol[:, :, lo:hi].max(axis=2) for lo, hi in x_planes]
     return [np.asarray(s, dtype=np.float32) for s in dask.compute(*slabs)]
 
@@ -155,7 +153,6 @@ def tissue_fractions(
     scan_layer: int,
     background_length: int,
     zy_threshold_multiplier: float,
-    camera_thresholds: Optional[Dict[int, float]] = None,
 ) -> Dict[int, float]:
     """Tissue-row fraction of every chunk: the lowest over ``channels``.
 
@@ -175,8 +172,6 @@ def tissue_fractions(
         Trailing x columns (full-resolution pixels) used for the noise floor.
     zy_threshold_multiplier : float
         Signal threshold multiplier.
-    camera_thresholds : dict of int to float, optional
-        Threshold multiplier of a camera, instead of ``zy_threshold_multiplier``.
 
     Returns
     -------
@@ -191,11 +186,13 @@ def tissue_fractions(
         chunks = _chunks_by_number(input_path, cam)
         layer = available_layer(next(iter(chunks.values())), scan_layer)
         bg_len, x_stride = _level_settings(background_length, layer)
-        mult = (camera_thresholds or {}).get(cam, zy_threshold_multiplier)
         for n, path in sorted(chunks.items()):
             tile = open_tile_array(path, layer, chunks=(128, 128, 128))
             frac = tissue_row_fraction(
-                crop_and_flip(tile, crop, flip, layer, path), bg_len, mult, x_stride
+                crop_and_flip(tile, crop, flip, layer),
+                bg_len,
+                zy_threshold_multiplier,
+                x_stride,
             )
             fractions[n] = min(fractions.get(n, 1.0), frac)
             print(f"  chunk {n}, channel {channel}: {frac:.0%} of rows in tissue",
@@ -215,7 +212,6 @@ def _auto_chunks(
     background_length: int,
     zy_threshold_multiplier: float,
     report_path: str,
-    camera_thresholds: Optional[Dict[int, float]] = None,
 ) -> List[int]:
     """Pick the chunks with the most tissue in every channel (both cameras).
 
@@ -246,8 +242,6 @@ def _auto_chunks(
         Signal threshold multiplier.
     report_path : str
         YAML file that records the tissue fractions and the pick.
-    camera_thresholds : dict of int to float, optional
-        Threshold multiplier of a camera, instead of ``zy_threshold_multiplier``.
 
     Returns
     -------
@@ -256,7 +250,7 @@ def _auto_chunks(
     """
     fractions = tissue_fractions(
         input_path, params, slice_number, channels, scan_layer, background_length,
-        zy_threshold_multiplier, camera_thresholds,
+        zy_threshold_multiplier,
     )  # fmt: skip
     chosen = choose_reference_tiles(fractions, count, min_tissue, edge_margin)
     print(f"[auto chunks] chunks for channel registration: {chosen}")
@@ -330,21 +324,17 @@ def register_channels(
     slice_number: int,
     channels: list[str],
     out: str,
-    reference_channel: str = "488",
-    chunk_numbers: Optional[list[int]] = None,
-    n_chunks: int = 5,
+    reference_channel: str,
+    selected_chunks: Optional[list[int]] = None,
+    n_chunks: int = 7,
     min_tissue_fraction: float = 0.85,
     edge_margin: int = 3,
     auto_scan_layer: int = 3,
     background_length: int = 200,
     zy_threshold_multiplier: float = 1.1,
-    zy_threshold_cam1: Optional[float] = None,
-    zy_threshold_cam2: Optional[float] = None,
     layer: int = 0,
-    model: str = "scale_rotation",
+    model: str = "scale_rotation_translation",
     max_rotation_deg: float = 3.0,
-    x_min: Optional[float] = None,
-    x_max: Optional[float] = None,
     n_slabs: int = 64,
     slab_thickness: int = 16,
     z_trim_start: float = 15,
@@ -368,13 +358,13 @@ def register_channels(
         Channels to register (the reference may be listed; it gets the identity).
     out : str
         Output path containing ``{channel}``, e.g. ``reg/slice131_{channel}.yaml``.
-    reference_channel : str, default="488"
+    reference_channel : str
         Channel everything is registered to.
-    chunk_numbers : list of int, optional
+    selected_chunks : list of int, optional
         Chunk numbers (1 = chunk-0001) compared; the same number is read from both
         cameras. Results are averaged, weighted by the held-out score. If not
         given, the ``n_chunks`` chunks with the most tissue are used.
-    n_chunks : int, default=5
+    n_chunks : int, default=7
         Chunks picked automatically (spread over the tissue-rich middle).
     min_tissue_fraction : float, default=0.85
         Minimum fraction of a chunk's rows in tissue (in every channel) for it to be
@@ -387,22 +377,17 @@ def register_channels(
         Trailing x columns (full-resolution pixels) used for the noise floor.
     zy_threshold_multiplier : float, default=1.1
         Tissue signal threshold multiplier.
-    zy_threshold_cam1, zy_threshold_cam2 : float, optional
-        Multiplier for one camera (dim channels need a lower one); default
-        ``zy_threshold_multiplier``.
     layer : int, default=0
         Pyramid level (0 = full resolution).
-    model : str, default="scale_rotation"
-        translation | rigid | similarity | scale_translation | scale_rotation |
-        affine. ``scale_rotation`` is a small rotation, a scale per axis and a
-        translation.
+    model : str, default="scale_rotation_translation"
+        translation | rigid | similarity | scale_translation |
+        scale_rotation_translation | affine. ``scale_rotation_translation`` is a
+        small rotation, a scale per axis and a translation.
     max_rotation_deg : float, default=3.0
         Largest rotation RANSAC accepts.
-    x_min, x_max : float, optional
-        x range of the slabs in full-resolution planes (``x_max`` exclusive);
-        default the whole chunk.
     n_slabs : int, default=64
-        Slabs along x; even ones are fit, odd ones held out.
+        Slabs spread over the whole x length of the chunk; even ones are fit, odd
+        ones held out.
     slab_thickness : int, default=16
         x planes (of ``layer``) max-projected into one slab.
     z_trim_start, z_trim_end : float, default=15
@@ -441,8 +426,8 @@ def register_channels(
         if c != reference_channel
         and (force or not Path(out.format(channel=c)).exists())
     ]  # fmt: skip
-    if not chunk_numbers and todo:
-        chunk_numbers = _auto_chunks(
+    if not selected_chunks and todo:
+        selected_chunks = _auto_chunks(
             input_path, params, slice_number, [reference_channel, *todo], n_chunks,
             min_tissue_fraction, edge_margin, auto_scan_layer, background_length,
             zy_threshold_multiplier,
@@ -450,11 +435,6 @@ def register_channels(
                 os.path.dirname(out.format(channel=channels[0])) or ".",
                 f"slice{int(slice_number):03d}_chunks.yaml",
             ),
-            {
-                cam: val
-                for cam, val in ((1, zy_threshold_cam1), (2, zy_threshold_cam2))
-                if val is not None
-            },
         )  # fmt: skip
 
     for channel in channels:
@@ -470,7 +450,7 @@ def register_channels(
         else:
             cam = _camera_of(params, channel)
             chunks = _chunks_by_number(input_path, cam)
-            for n in chunk_numbers or []:
+            for n in selected_chunks or []:
                 if n not in chunks or n not in ref_chunks:
                     raise ValueError(
                         f"chunk {n} is missing for camera {cam} or "
@@ -481,7 +461,7 @@ def register_channels(
                         _register_chunk(
                             n, ref_chunks[n], chunks[n], ref_cam, cam,
                             reference_channel, channel, slice_number, params, layer,
-                            model, max_rotation_deg, x_min, x_max, n_slabs,
+                            model, max_rotation_deg, n_slabs,
                             slab_thickness, z_trim_start, z_trim_end, epsilon,
                             iterations, min_inliers,
                         )
@@ -533,8 +513,6 @@ def register_channels(
                     "axes": "z,y",
                     "n_slabs": int(n_slabs),
                     "slab_thickness": int(slab_thickness),
-                    "x_min": x_min,
-                    "x_max": x_max,
                     "z_trim_start": float(z_trim_start),
                     "z_trim_end": float(z_trim_end),
                     "max_rotation_deg": float(max_rotation_deg),
@@ -556,8 +534,6 @@ def _register_chunk(
     layer: int,
     model: str,
     max_rotation_deg: float,
-    x_min: Optional[float],
-    x_max: Optional[float],
     n_slabs: int,
     slab_thickness: int,
     z_trim_start: float,
@@ -576,7 +552,7 @@ def _register_chunk(
         the transform) and ``info`` (matches, inliers, rms_px).
     """
     nx = open_tile_array(ref_path, layer).shape[2]
-    x_planes = slab_x_planes(nx, layer, x_min, x_max, n_slabs, slab_thickness)
+    x_planes = slab_x_planes(nx, layer, None, None, n_slabs, slab_thickness)
     ref = load_slabs(
         ref_path, ref_cam, ref_channel, slice_number, params, layer, x_planes
     )
