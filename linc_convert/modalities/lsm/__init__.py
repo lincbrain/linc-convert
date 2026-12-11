@@ -16,6 +16,12 @@ try:
         "register_chunks",
         "register_channels",
         "stitch_chunks",
+<<<<<<< HEAD
+=======
+        "optix_corrections",
+        "optix_deconvolve",
+        "pick_tissue_chunks"
+>>>>>>> dd0f80d37b991dff6b09ee32c002c075132f10a6
     ]
 
     from . import (
@@ -23,6 +29,9 @@ try:
         create_corrections,
         mosaic,
         multi_slice,
+        optix_corrections,
+        optix_deconvolve,
+        pick_tissue_chunks,
         prd,
         register_channels,
         register_chunks,
