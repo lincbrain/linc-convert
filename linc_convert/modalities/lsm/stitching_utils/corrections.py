@@ -69,7 +69,8 @@ def calibrate_tile(
     threshold_multiplier: float,
     x_stride: int = X_STRIDE,
     column_mask_fraction: Optional[float] = None,
-) -> Tuple[np.ndarray, np.ndarray]:
+    return_signal: bool = False,
+) -> Tuple[np.ndarray, ...]:
     """Compute the noise map and the (z, y) scaler map of one chunk and channel.
 
     A pixel is signal if it is at least ``median(noise map) * threshold_multiplier``.
@@ -89,6 +90,8 @@ def calibrate_tile(
     column_mask_fraction : float, optional
         If given, use the same columns for every row (see ``keep_columns``).
         None thresholds pixel by pixel.
+    return_signal : bool, default=False
+        Also return the raw (noise-subtracted) signal of every row.
 
     Returns
     -------
@@ -97,6 +100,9 @@ def calibrate_tile(
     scaler_map : numpy.ndarray
         Multiplier per (z, y) row, shape (Z, Y). Rows without usable signal
         are 1e-9.
+    signal_map : numpy.ndarray
+        Only if ``return_signal``: median noise-subtracted signal per row (the
+        brightness of the tissue there), NaN for unusable rows.
     """
     vol = vol.astype(np.float32)
     noise_map = compute_noise_map(vol, background_length)
@@ -144,7 +150,10 @@ def calibrate_tile(
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", category=RuntimeWarning)
         reciprocal = 1.0 / (raw_scaler / target)
-    return noise_map, np.nan_to_num(reciprocal, nan=1e-9)
+    scaler_map = np.nan_to_num(reciprocal, nan=1e-9)
+    if return_signal:
+        return noise_map, scaler_map, raw_scaler
+    return noise_map, scaler_map
 
 
 def correction_paths(corrections_dir: str, channel: str) -> Dict[str, str]:

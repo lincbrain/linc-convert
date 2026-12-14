@@ -6,8 +6,7 @@ import scipy.ndimage
 
 from linc_convert.modalities.lsm.stitching_utils.corrections import MIN_SCALER
 
-RAMP_POWER = 1  # linear ramp: 1 = linear blend; larger = longer plateau at 0.5
-RAMP_SHAPES = ("cosine", "linear", "step")
+RAMP_SHAPES = ("step", "cosine")
 CONFIDENCE_POWER = 0.5  # row confidence = (1 / multiplier) ** this; 0 = pure ramp
 
 
@@ -43,9 +42,9 @@ def ramp_weights(n: int, shape: str = "cosine") -> np.ndarray:
     ----------
     n : int
         Number of overlapping rows.
-    shape : {"cosine", "linear", "step"}, default="cosine"
-        ``cosine``: raised cosine, flat at both ends. ``linear``: straight ramp.
-        ``step``: hard cut at the midpoint of the overlap.
+    shape : {"step", "cosine"}, default="cosine"
+        ``step``: hard cut at the midpoint of the overlap. ``cosine``: raised
+        cosine, flat at both ends.
 
     Returns
     -------
@@ -57,14 +56,10 @@ def ramp_weights(n: int, shape: str = "cosine") -> np.ndarray:
     ValueError
         If ``shape`` is unknown.
     """
-    t = np.linspace(0, 1, n)
     if shape == "step":
         return (np.arange(n) >= n / 2).astype(np.float64)
     if shape == "cosine":
-        return 0.5 - 0.5 * np.cos(np.pi * t)
-    if shape == "linear":
-        u = 2 * t - 1
-        return 0.5 + 0.5 * np.sign(u) * np.abs(u) ** RAMP_POWER
+        return 0.5 - 0.5 * np.cos(np.pi * np.linspace(0, 1, n))
     raise ValueError(f"ramp shape must be one of {RAMP_SHAPES}, got {shape!r}")
 
 
@@ -96,7 +91,7 @@ def blend_overlap(
         Mosaic z size.
     overlap : int
         Number of overlapping rows.
-    ramp : {"cosine", "linear", "step"}, default="cosine"
+    ramp : {"step", "cosine"}, default="cosine"
         Shape of the blend ramp (see ``ramp_weights``).
 
     Returns

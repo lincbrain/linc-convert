@@ -2,6 +2,7 @@
 
 import math
 import os
+import re
 from glob import glob
 from pathlib import Path
 from typing import Any, Callable, List, Optional, Sequence, Tuple, Union, cast
@@ -49,6 +50,14 @@ def stored_axes_permutation() -> Tuple[int, int, int]:
             f"{STORED_AXES_ENV} must be a permutation of 'zyx', got {order!r}"
         )
     return tuple(order.index(a) for a in "zyx")  # type: ignore[return-value]
+
+
+def chunk_number(path: PathLike) -> int:
+    """Read the chunk number from a chunk folder name (``..._chunk-0023_...`` is 23)."""
+    found = re.search(r"chunk-?(\d+)", Path(path).name)
+    if found is None:
+        raise ValueError(f"cannot read the chunk number from {Path(path).name}")
+    return int(found.group(1))
 
 
 def discover_tile_paths(input_path: str, camera_id: int) -> List[str]:
@@ -171,7 +180,10 @@ def level_range(rng: Sequence[int], size: int, layer: int) -> Tuple[int, int]:
 
 
 def crop_and_flip(
-    tile: da.Array, crop: Crop, vertical_flip: bool, layer: int = 0
+    tile: da.Array,
+    crop: Crop,
+    vertical_flip: bool,
+    layer: int = 0,
 ) -> da.Array:
     """Crop a chunk to a channel's crop and flip z if needed.
 
@@ -222,22 +234,25 @@ def write_tiff(path: Union[str, Path], array: np.ndarray) -> None:
 
 
 def start_dask(
-    memory_gb: int,
+    memory_gb: Optional[int],
     max_threads_per_worker: int = 8,
     task_gb: Optional[float] = None,
     reserve_gb: float = 0.0,
 ) -> Client:
-    """Start a local dask cluster limited to a total amount of memory.
+    """Start a local dask cluster, optionally limited to a total amount of memory.
 
-    CPUs come from ``SLURM_CPUS_PER_TASK`` or the process affinity. The workers share
-    ``memory_gb - reserve_gb``, spill to disk early and pause at 75% of their limit.
-    With ``task_gb`` the threads are capped so that running tasks need at most 70% of
-    the workers' memory. Spill files go to ``DASK_TEMPORARY_DIRECTORY`` if set.
+    CPUs come from ``SLURM_CPUS_PER_TASK`` or the process affinity. With
+    ``memory_gb`` the workers share ``memory_gb - reserve_gb``, spill to disk early
+    and pause at 75% of their limit, and with ``task_gb`` the threads are capped so
+    that running tasks need at most 70% of the workers' memory. Without it the
+    workers have no memory limit. Spill files go to ``DASK_TEMPORARY_DIRECTORY`` if
+    set.
 
     Parameters
     ----------
-    memory_gb : int
-        Total memory, in GB, that this process and dask together may use.
+    memory_gb : int or None
+        Total memory, in GB, that this process and dask together may use; None
+        sets no limit (``task_gb`` and ``reserve_gb`` are then ignored).
     max_threads_per_worker : int, default=8
         Upper bound on threads per worker; more CPUs mean more workers.
     task_gb : float, optional
@@ -256,10 +271,10 @@ def start_dask(
         If ``memory_gb`` is not a positive integer, or ``reserve_gb`` leaves less
         than 1 GB for the workers.
     """
-    if int(memory_gb) != memory_gb or memory_gb < 1:
+    if memory_gb is not None and (int(memory_gb) != memory_gb or memory_gb < 1):
         raise ValueError(f"memory_gb must be a positive integer, got {memory_gb!r}")
-    usable = float(memory_gb) - float(reserve_gb)
-    if usable < 1:
+    usable = None if memory_gb is None else float(memory_gb) - float(reserve_gb)
+    if usable is not None and usable < 1:
         raise ValueError(
             f"memory_gb {memory_gb} minus reserve_gb {reserve_gb:.1f} "
             "leaves less than 1 GB for the dask workers"
@@ -271,9 +286,11 @@ def start_dask(
     else:
         n_cpus = os.cpu_count() or 1
     n_threads = n_cpus
-    if task_gb:
+    if task_gb and usable is not None:
         n_threads = max(1, min(n_cpus, int(0.7 * usable // float(task_gb))))
-    n_workers = max(1, min(math.ceil(n_threads / max_threads_per_worker), int(usable)))
+    n_workers = max(1, math.ceil(n_threads / max_threads_per_worker))
+    if usable is not None:
+        n_workers = min(n_workers, max(1, int(usable)))
     threads = max(1, n_threads // n_workers)
     # long tcp timeouts: the scheduler runs in this process and can stall for minutes
     # on a large graph; spill early and pause before a worker nears its limit
@@ -290,7 +307,7 @@ def start_dask(
     cluster = LocalCluster(
         n_workers=n_workers,
         threads_per_worker=threads,
-        memory_limit=f"{usable / n_workers:.3f}GiB",
+        memory_limit=None if usable is None else f"{usable / n_workers:.3f}GiB",
         dashboard_address=None,
     )
     note = ""
@@ -299,10 +316,16 @@ def start_dask(
             f"; {n_cpus - n_threads} of {n_cpus} CPUs left idle because a task "
             f"may need up to {task_gb:.1f} GiB"
         )
-    print(
-        f"dask: {n_workers} worker(s) x {threads} thread(s), "
-        f"{usable / n_workers:.1f} GiB each ({usable:.0f} GiB of the {memory_gb} "
-        f"GiB total; {reserve_gb:.1f} GiB kept for the main process){note}",
-        flush=True,
-    )
+    if usable is None:
+        print(
+            f"dask: {n_workers} worker(s) x {threads} thread(s), no memory limit",
+            flush=True,
+        )
+    else:
+        print(
+            f"dask: {n_workers} worker(s) x {threads} thread(s), "
+            f"{usable / n_workers:.1f} GiB each ({usable:.0f} GiB of the {memory_gb} "
+            f"GiB total; {reserve_gb:.1f} GiB kept for the main process){note}",
+            flush=True,
+        )
     return Client(cluster)

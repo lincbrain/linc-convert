@@ -45,14 +45,19 @@ tensorstore = { version = "*", optional = true }
 dask-image = { version = "*", optional = true }
 pyyaml = { version = "*", optional = true }
 pillow = { version = "*", optional = true }
+scikit-image = { version = "*", optional = true }
+distributed = { version = "*", optional = true }
 
 [tool.poetry.extras]
 df = ["glymur"]
-lsm = ["tifffile", "dask-image"]
+lsm = ["tifffile", "dask-image", "scipy", "pyyaml", "scikit-image", "distributed"]
 psoct = ["h5py", "scipy", "pyyaml", "pillow"]
 wk = ["wkw"]
 ts = ["tensorstore"]
-all = ["glymur", "tifffile", "h5py", "scipy", "wkw", "tensorstore", "dask-image", "pyyaml", "pillow"]
+all = [
+    "glymur", "tifffile", "h5py", "scipy", "wkw", "tensorstore", "dask-image", "pyyaml",
+    "pillow", "scikit-image", "distributed",
+]
 
 [tool.poetry.group.dev]
 optional = true

@@ -8,7 +8,6 @@ Needs ``linc_convert`` only for its zarr output and config (``ZarrConfig``,
         camera_id=1, slice_number=60,
         coords_path="…/registration_{channel}.yaml",  # from register_chunks
         corrections_dir="…/60_corrections",       # written by create_corrections
-        voxel_size=[1.0, 1.0, 1.0],
         general_config=GeneralConfig(out="…/stitched"), zarr_config=ZarrConfig(...))
 
 For each channel of the camera and each chunk:
@@ -20,20 +19,22 @@ For each channel of the camera and each chunk:
    cast to uint16.
 3. Skew correction: shear x as a function of z (``x += shear_x * z``; the chunk is
    shifted so x starts at 0) from the skew angle and raw voxel sizes in the
-   metadata YAML, and optionally z as a function of y (``z += shear_z * y``, from
-   register_chunks' ``dz`` when ``dz_as_shear_z`` is set). The chunk grows so
-   nothing is cut off.
+   metadata YAML, and z as a function of y (``z += shear_z * y``, from
+   register_chunks' ``dz``; on by default, ``dz_as_shear_z``). The chunk grows so
+   nothing is cut off. Alternatively ``dz_as_offset`` shifts chunk ``i`` rigidly
+   by ``round(i * dz)`` in z (no shear).
 4. Join the overlap with the previous chunk: ``"step"`` (default) cuts at the
-   midpoint of the overlap; ``"cosine"`` or ``"linear"`` blend it (times
-   1/scaler confidence).
+   midpoint of the overlap; ``"cosine"`` blends it (times 1/scaler
+   confidence).
 
-Optionally (``channel_registration``; in development, does not work yet) every
-channel is registered to a reference channel in the same resample as the skew.
+Optionally (``channel_registration``) every channel is registered to a reference
+channel in the same resample as the skew.
 
 Chunk positions come from the register_chunks YAML: chunk ``i`` starts at
 ``round(i * weighted_average.y_offset)`` (full-resolution pixels, in the
-stitching-cropped frame). All chunks start at z = 0. ``weighted_average.dz`` is
-ignored unless ``dz_as_shear_z`` is set (``shear_z = -dz / y_offset``).
+stitching-cropped frame). All chunks start at z = 0 unless ``dz_as_offset`` is set
+(chunk ``i`` at ``round(i * dz)``). ``weighted_average.dz`` is applied as a shear
+(``shear_z = -dz / y_offset``, the default) or, with ``dz_as_offset``, as offsets.
 
 Output: ``{general_config.out}/{channel}`` (OME-Zarr with a pyramid, written with
 ``space_scale=voxel_size``). The mosaic is written in bands, one band being one row
@@ -61,7 +62,7 @@ import json
 import os
 import shutil
 from dataclasses import dataclass
-from typing import List, Optional, Tuple, Union
+from typing import Any, List, Optional, Tuple, Union
 
 import cyclopts
 import dask.array as da
@@ -92,6 +93,7 @@ from linc_convert.modalities.lsm.stitching_utils.corrections import (
 )
 from linc_convert.modalities.lsm.stitching_utils.io import (
     atomic_write,
+    chunk_number,
     crop_and_flip,
     discover_tile_paths,
     level_range,
@@ -109,6 +111,7 @@ from linc_convert.modalities.lsm.stitching_utils.scan_metadata import (
     Crop,
     get_channel_names,
     get_crops,
+    get_output_voxel_size,
     get_skew_shear,
     get_vertical_flip,
 )
@@ -134,25 +137,6 @@ class RegisteredChannel:
     ref_shape: Tuple[int, int, int]
 
 
-def _resolve_tile_paths(
-    input_path: str, camera_id: int, coords_path: str, all_chunks: bool = False
-) -> List[str]:
-    """Chunk folders of the camera: those listed in ``coords_path``, or all."""
-    with open(coords_path) as f:
-        listed = (yaml.safe_load(f) or {}).get("chunks")
-    if all_chunks or not listed:
-        return discover_tile_paths(input_path, camera_id)
-    tile_paths = [
-        os.path.join(input_path, os.path.basename(str(c).rstrip("/"))) for c in listed
-    ]
-    missing = [p for p in tile_paths if not os.path.isdir(p)]
-    if missing:
-        raise FileNotFoundError(
-            f"Chunk(s) listed in {coords_path} not found in {input_path}: {missing[:3]}"
-        )
-    return tile_paths
-
-
 # Target dask block (z, y, x) of the raw chunks, rounded down to a multiple of the
 # stored chunks: few large blocks keep the task graph small at full resolution.
 # y is never split: with a z shear the nearest-neighbour shear of dask-image is off
@@ -165,6 +149,18 @@ def _checkpoint_path(out_dir: str) -> str:
     return out_dir.rstrip("/") + ".stitch_checkpoint.json"
 
 
+def _canonical(value: Any) -> Any:
+    """Round floats (and nested floats) to 9 decimals, so that checkpoints
+    compare equal despite last-digit differences, e.g. ``tan`` on another CPU."""
+    if isinstance(value, float):
+        return round(value, 9)
+    if isinstance(value, dict):
+        return {k: _canonical(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_canonical(v) for v in value]
+    return value
+
+
 def _read_checkpoint(path: str, signature: dict) -> Optional[dict]:
     """Return the checkpoint if it exists and belongs to this exact stitch."""
     if not os.path.exists(path):
@@ -174,8 +170,17 @@ def _read_checkpoint(path: str, signature: dict) -> Optional[dict]:
             state = json.load(f)
     except (OSError, ValueError):
         return None
-    if state.get("signature") != signature:
-        print("  checkpoint was made with different inputs; starting over")
+    old = state.get("signature")
+    if _canonical(old) != _canonical(signature):
+        old = old if isinstance(old, dict) else {}
+        keys = set(old) | set(signature)
+        diff = sorted(
+            k for k in keys if _canonical(old.get(k)) != _canonical(signature.get(k))
+        )
+        print(
+            "  checkpoint was made with different inputs "
+            f"({', '.join(diff) or 'signature'} changed); starting over"
+        )
         return None
     return state
 
@@ -258,13 +263,17 @@ def _layout(
     channel: str,
     dz_as_shear_z: bool,
     layer: int = 0,
+    dz_as_offset: bool = False,
+    per_chunk: bool = False,
 ) -> Tuple[List[int], List[int], float]:
     """Y positions, z origins and z shear of the chunks of one channel.
 
-    Chunk ``i`` starts at ``round(i * y_offset)``, all z origins are 0, and
-    ``dz`` becomes ``shear_z = -dz / y_offset`` if ``dz_as_shear_z`` is set. The
-    registration YAML is in full-resolution pixels; on ``layer`` the positions
-    are divided by ``2 ** layer`` (``shear_z`` is a ratio and does not change).
+    Chunk ``i`` starts at ``round(i * y_offset)``. By default all z origins are
+    0; with ``dz_as_offset`` chunk ``i`` starts at z = ``round(i * dz)`` (the
+    chunks are rigidly shifted, not sheared), and with ``dz_as_shear_z`` ``dz``
+    becomes ``shear_z = -dz / y_offset``. The registration YAML is in
+    full-resolution pixels; on ``layer`` the positions are divided by
+    ``2 ** layer`` (``shear_z`` is a ratio and does not change).
 
     Parameters
     ----------
@@ -278,6 +287,11 @@ def _layout(
         Apply ``dz`` as a z shear.
     layer : int, default=0
         Pyramid level.
+    dz_as_offset : bool, default=False
+        Apply ``dz`` as a z offset between consecutive chunks.
+    per_chunk : bool, default=False
+        Use each chunk's own ``chunk_positions`` (from ``register_chunks
+        --all_pairs``) instead of ``i * y_offset`` and ``i * dz``.
 
     Returns
     -------
@@ -288,6 +302,35 @@ def _layout(
     n = len(tile_paths)
     positions_y, dz = load_tile_positions(coords, n)
     shear_z = 0.0
+    if per_chunk:
+        if dz_as_shear_z:
+            raise ValueError("per_chunk_registration needs dz_as_offset, not shear")
+        with open(coords) as f:
+            listed = (yaml.safe_load(f) or {}).get("chunk_positions")
+        if not listed:
+            raise KeyError(
+                f"{coords} has no chunk_positions: run register_chunks with "
+                "--all_pairs"
+            )
+        table = {int(e["chunk"]): e for e in listed}
+        numbers = [chunk_number(p) for p in tile_paths]
+        gone = [c for c in numbers if c not in table]
+        if gone:
+            raise ValueError(f"{coords} has no position for chunks {gone}")
+        y0, z0 = table[numbers[0]]["y"], table[numbers[0]]["dz"]
+        scale = 2**layer
+        positions_y = [int(round((table[c]["y"] - y0) / scale)) for c in numbers]
+        positions_z = (
+            [int(round((table[c]["dz"] - z0) / scale)) for c in numbers]
+            if dz_as_offset
+            else [0] * n
+        )
+        n_avg = sum(not table[c]["own"] for c in numbers[1:])
+        print(
+            f"channel {channel}: per-chunk positions ({n_avg} of {n - 1} steps from "
+            "the average)"
+        )
+        return positions_y, positions_z, shear_z
     if dz_as_shear_z:
         with open(coords) as f:
             y_offset = float(yaml.safe_load(f)["weighted_average"]["y_offset"])
@@ -296,13 +339,20 @@ def _layout(
             f"channel {channel}: dz = {dz:.3f} px over y_offset "
             f"{y_offset:.2f} px -> shear_z = {shear_z:.6f}"
         )
-    elif abs(dz) > 0.5:
+    elif abs(dz) > 0.5 and not dz_as_offset:
         print(
             f"channel {channel}: NOTE dz = {dz:.2f} px is not applied "
-            "(dz_as_shear_z=False)"
+            "(dz_as_shear_z=False, dz_as_offset=False)"
         )
     scale = 2**layer
-    return [int(round(y / scale)) for y in positions_y], [0] * n, shear_z
+    positions_z = [0] * n
+    if dz_as_offset:
+        positions_z = [int(round(i * dz / scale)) for i in range(n)]
+        print(
+            f"channel {channel}: dz = {dz:.3f} px applied as a z offset of "
+            f"{dz / scale:.3f} px (layer {layer}) per chunk"
+        )
+    return [int(round(y / scale)) for y in positions_y], positions_z, shear_z
 
 
 def _parse_sigma_um(text: Union[str, float]) -> Tuple[float, float, float]:
@@ -361,6 +411,59 @@ def _weights(scaler: np.ndarray, shear_z: float, z_out: int) -> np.ndarray:
     if shear_z >= 0:
         return sheared_weights(scaler, shear_z, z_out)
     return sheared_weights(scaler[::-1], -shear_z, z_out)[::-1]
+
+
+def map_window(
+    tile_shape: Tuple[int, ...],
+    split: Crop,
+    stitch: Crop,
+    vertical_flip: bool,
+    layer: int,
+) -> Tuple[slice, slice]:
+    """Rows of the ``splitCrop`` maps that a ``stitchingCrop`` chunk covers.
+
+    Parameters
+    ----------
+    tile_shape : tuple of int
+        Shape (Z, Y, X) of an uncropped chunk at ``layer``.
+    split, stitch : tuple
+        ``splitCrop`` (the maps' region) and ``stitchingCrop`` of the channel,
+        ``(z_start, z_end, y_start, y_end)`` in full-resolution pixels.
+    vertical_flip : bool
+        Whether the camera's chunks (and the maps) are flipped along z.
+    layer : int
+        Pyramid level of the chunks and the maps.
+
+    Returns
+    -------
+    tuple of slice
+        ``(z, y)`` slices into the maps.
+
+    Raises
+    ------
+    ValueError
+        If the stitching crop is not inside the split crop.
+    """
+    shape = (tile_shape[0], tile_shape[1], 1)
+    out = []
+    for axis, name in ((0, "z"), (1, "y")):
+        # original index of every map row / chunk row along this axis
+        order = (-1, 1, 1) if axis == 0 else (1, -1, 1)
+        idx = np.broadcast_to(np.arange(shape[axis]).reshape(order), shape)
+        rows = [
+            np.moveaxis(crop_and_flip(idx, c, vertical_flip, layer), axis, 0)[:, 0, 0]
+            for c in (split, stitch)
+        ]
+        maps, chunk = rows
+        hits = np.flatnonzero(maps == chunk[0]) if chunk.size else []
+        start = int(hits[0]) if len(hits) else -1
+        if start < 0 or not np.array_equal(maps[start : start + chunk.size], chunk):
+            raise ValueError(
+                f"the stitchingCrop is not inside the splitCrop along {name} "
+                f"(stitchingCrop {stitch}, splitCrop {split})"
+            )
+        out.append(slice(start, start + chunk.size))
+    return out[0], out[1]
 
 
 def _stitch_bands(
@@ -536,7 +639,7 @@ def _stitch_bands(
     def finish_oldest() -> None:
         band, futures = pending.pop(0)
         print(f"  waiting for band {band + 1}/{n_bands}", flush=True)
-        progress(futures, notebook=False)
+        progress(futures, notebook=False, interval="10s")
         for fut in futures:
             fut.result()
         print(flush=True)
@@ -583,11 +686,12 @@ def stitch_channel(
     layer: int = 0,
     y_range: Tuple[Optional[int], Optional[int]] = (None, None),
     x_range: Tuple[Optional[int], Optional[int]] = (None, None),
-    memory_gb: int = 128,
+    memory_gb: Optional[int] = None,
     parallel_bands: int = 2,
     x_tolerance: int = 64,
     registered: Optional[RegisteredChannel] = None,
-    blend_ramp: str = "cosine",
+    blend_ramp: str = "step",
+    maps_window: Optional[Tuple[slice, slice]] = None,
 ) -> None:
     """Stitch all chunks of one channel into an OME-Zarr mosaic, lazily.
 
@@ -636,12 +740,15 @@ def stitch_channel(
         full-resolution pixels (and whose z and y agree) is zero-padded or cut to
         the first chunk's length, with a warning. 0 requires identical shapes.
         Not used with ``registered``.
-    blend_ramp : {"cosine", "linear", "step"}, default="cosine"
+    blend_ramp : {"step", "cosine"}, default="step"
         Shape of the blend across each overlap (see ``blending.ramp_weights``).
     registered : RegisteredChannel, optional
-        Register the channel to the reference channel (in development): chunks
-        are split, flipped, corrected with this channel's ``splitCrop`` maps and
-        resampled once by the registration combined with the skew shears.
+        Register the channel to the reference channel: chunks are split, flipped,
+        corrected with this channel's ``splitCrop`` maps and resampled once by the
+        registration combined with the skew shears.
+    maps_window : tuple of slice, optional
+        ``(z, y)`` part of the ``splitCrop`` maps that the cropped chunks cover
+        (see ``map_window``); without ``registered``, the maps are cut to it.
 
     Notes
     -----
@@ -682,7 +789,8 @@ def stitch_channel(
 
     def open_tile(path: str) -> da.Array:
         """Chunk as stitched; its x length is matched to the first chunk's if the
-        difference is within ``x_tol`` (z and y must agree)."""
+        difference is within ``x_tol`` (z and y must agree).
+        """
         arr = open_tile_exact(path)
         dx = arr.shape[2] - raw_shape[2]
         if dx != 0 and arr.shape[:2] == raw_shape[:2] and abs(dx) <= x_tol:
@@ -718,7 +826,7 @@ def stitch_channel(
                     f"corrections for channel {channel} have shape {noise.shape}, "
                     f"but the split chunks at layer {layer} are (Z, Y)="
                     f"{split_shape[:2]}; run create_corrections with "
-                    f"layer={layer} and crop_kind=splitCrop"
+                    f"layer={layer}"
                 )
             return (
                 noise,
@@ -732,11 +840,13 @@ def stitch_channel(
                     (z_out, sy, x_out),
                 ),
             )
+        if maps_window is not None:
+            noise, scaler = noise[maps_window], scaler[maps_window]
         if noise.shape != (sz, sy) or scaler.shape != (sz, sy):
             raise ValueError(
-                f"corrections for channel {channel} have shape {noise.shape}, "
-                f"but chunks at layer {layer} are (Z, Y)=({sz}, {sy}); run "
-                f"create_corrections with layer={layer}"
+                f"corrections for channel {channel} cut to the stitchingCrop have "
+                f"shape {noise.shape}, but chunks at layer {layer} are (Z, Y)="
+                f"({sz}, {sy}); run create_corrections with layer={layer}"
             )
         return noise, scaler, _weights(scaler, shear_z, z_out)
 
@@ -802,8 +912,7 @@ def stitch_channel(
         )
     if windowed:
         signature["window"] = [y0, y1, x0, x1]
-    if blend_ramp != "linear":  # keeps checkpoints of earlier linear runs
-        signature["blend_ramp"] = blend_ramp
+    signature["blend_ramp"] = blend_ramp
     ckpt = _checkpoint_path(out_dir)
     state = _read_checkpoint(ckpt, signature)
     if state is not None and not os.path.isdir(out_dir):
@@ -848,7 +957,9 @@ def stitch_channel(
     # float32 working copy of the raw chunk pieces and of the blended overlap rows
     task_gb = 4.0 * block_gib + 0.5
     client = start_dask(
-        memory_gb, task_gb=task_gb, reserve_gb=max(2.0, 0.1 * memory_gb)
+        memory_gb,
+        task_gb=task_gb,
+        reserve_gb=0.0 if memory_gb is None else max(2.0, 0.1 * memory_gb),
     )
     try:
         _stitch_bands(
@@ -902,10 +1013,11 @@ def stitch_chunks(
     coords_path: str,
     corrections_dir: str,
     *,
-    voxel_size: List[float] = [1, 1, 1],
-    memory_gb: int = 128,
-    all_chunks: bool = False,
-    dz_as_shear_z: bool = False,
+    voxel_size: Optional[List[float]] = None,
+    memory_gb: Optional[int] = None,
+    dz_as_shear_z: bool = True,
+    dz_as_offset: bool = False,
+    per_chunk_registration: bool = False,
     restart: bool = False,
     parallel_bands: int = 2,
     x_tolerance: int = 64,
@@ -917,7 +1029,7 @@ def stitch_chunks(
     projection_highpass_um: str = "10,20,20",
     blend_ramp: str = "step",
     channel_registration: Optional[str] = None,
-    reference_channel: str = "488",
+    reference_channel: Optional[str] = None,
     reference_camera_id: int = 2,
     registration_order: int = 1,
     layer: int = 0,
@@ -933,10 +1045,8 @@ def stitch_chunks(
     Parameters
     ----------
     input_path : str
-        Folder with the chunk ``*.ome.zarr`` folders. If the register_chunks
-        YAML lists ``chunks`` (and ``all_chunks`` is False), only those
-        (matched by file name) are stitched, in that order; otherwise all
-        chunks of the camera, sorted.
+        Folder with the chunk ``*.ome.zarr`` folders; every chunk of the camera
+        is stitched, sorted. Use ``min_y``/``max_y`` to stitch part of the slice.
     yaml_path : str
         Scan metadata YAML (crop definitions, flip, skew).
     camera_id : int
@@ -949,13 +1059,15 @@ def stitch_chunks(
         registration (e.g. ``registration/slice060_{channel}.yaml``).
     corrections_dir : str
         Folder written by ``create_corrections``.
-    voxel_size : list of float
-        Voxel size in x, y, z (microns) for the output metadata.
-    memory_gb : int, default=128
+    voxel_size : list of float, optional
+        Voxel size in x, y, z (microns) for the output metadata. Default: from the
+        metadata YAML (``voxelSize_um.rawAcquisition`` x and y, and its z divided
+        by ``cos(skewCorrection.delta_deg)``).
+    memory_gb : int, optional
         Total memory, in GB, that this process and its dask workers may use
         together (a tenth, at least 2 GB, is kept for this process). Worker
         threads are reduced if tasks writing one shard could not all fit, so
-        a smaller shard size allows more threads.
+        a smaller shard size allows more threads. Default: no memory limit.
     parallel_bands : int, default=2
         How many bands (rows of shards) are computed and written at the same time.
     x_tolerance : int, default=64
@@ -963,17 +1075,22 @@ def stitch_chunks(
         full-resolution pixels (and whose z and y lengths agree) is padded with zeros
         at the end of x, or cut, to the first chunk's length, with a warning
         (e.g. 45198 instead of 45204 columns). 0 requires identical shapes.
-    all_chunks : bool, default=False
-        Stitch every chunk of the camera (sorted), ignoring the ``chunks`` list
-        in the register_chunks YAML. Use it when the registration was run on a
-        subset of the chunks; positions are still ``round(i * y_offset)``.
-    dz_as_shear_z : bool, default=False
-        If False, ``weighted_average.dz`` from register_chunks is not applied.
-        If True, it is applied as a z shear of every chunk instead of as
-        offsets between chunks: ``shear_z = -dz / y_offset`` (z shift per y
-        step), with all chunk z offsets left at 0. A chunk's rows then move
-        in z by ``dz`` over one chunk step, which removes the z drift measured
-        between neighbouring chunks.
+    dz_as_shear_z : bool, default=True
+        Apply ``weighted_average.dz`` from register_chunks as a z shear of every
+        chunk instead of as offsets between chunks: ``shear_z = -dz / y_offset``
+        (z shift per y step), with all chunk z offsets left at 0. A chunk's rows
+        then move in z by ``dz`` over one chunk step, which removes the z drift
+        measured between neighbouring chunks. ``--no-dz-as-shear-z`` (without
+        ``dz_as_offset``) leaves ``dz`` unapplied.
+    dz_as_offset : bool, default=False
+        If True, ``weighted_average.dz`` is applied as a rigid z offset between
+        consecutive chunks: chunk ``i`` starts at z = ``round(i * dz)`` and is
+        not sheared. The mosaic grows in z to hold the shifted chunks. Replaces
+        ``dz_as_shear_z``.
+    per_chunk_registration : bool, default=False
+        Place every chunk by its own registration (``chunk_positions`` of the YAML
+        written by ``register_chunks --all_pairs``) instead of ``i * y_offset``
+        and ``i * dz``. Use with ``dz_as_offset``.
     restart : bool, default=False
         Ignore any checkpoints and rewrite every channel from scratch.
     projections : bool, default=True
@@ -999,22 +1116,22 @@ def stitch_chunks(
         ``"START,END"``: z planes (full-resolution pixels) left out at the start
         and end of z for the projections only. Existing projection TIFFs are not
         recomputed, so delete them to apply a new crop.
-    blend_ramp : {"cosine", "linear", "step"}, default="step"
+    blend_ramp : {"step", "cosine"}, default="step"
         Mix of the two chunks across an overlap: ``step`` (no blend: previous
-        chunk up to the midpoint of the overlap, then the new one), a raised
-        cosine, or linear. Resuming with another ramp starts again.
+        chunk up to the midpoint of the overlap, then the new one) or a raised
+        cosine. Resuming with another ramp starts again.
     channel_registration : str, optional
-        In development, does not work yet. Register every channel to
-        ``reference_channel`` while stitching. Path with ``{channel}`` of YAML
-        files giving the channel -> reference registration in (z, y, x) order and
-        full-resolution voxels: ``affine`` (4 x 4), or ``matrix`` (3 x 3) and
-        ``translation`` (3). Each channel is split with its ``splitCrop``, flipped,
-        corrected with its own maps (``create_corrections --crop_kind splitCrop``)
+        Register every channel to ``reference_channel`` while stitching. Path with
+        ``{channel}`` of YAML files giving the channel -> reference registration in
+        (z, y, x) order and full-resolution voxels: ``affine`` (4 x 4), or
+        ``matrix`` (3 x 3) and ``translation`` (3). Each channel is split with its
+        ``splitCrop``, flipped, corrected with its own maps (``create_corrections``)
         and resampled once into the reference channel's stitching crop. Chunk
         positions and output size are the reference channel's: ``coords_path`` is
         read for ``reference_channel`` and all chunks are stitched.
-    reference_channel : str, default="488"
+    reference_channel : str, optional
         Channel the others are registered to; it keeps its place (identity).
+        Required with ``channel_registration``.
     reference_camera_id : int, default=2
         Camera of ``reference_channel``.
     registration_order : int, default=1
@@ -1050,11 +1167,10 @@ def stitch_chunks(
         chunks and the register_chunks result disagree, a bound is negative,
         ``min`` is not below ``max``, or the window leaves nothing of the mosaic.
     FileNotFoundError
-        If a listed chunk or a correction file is missing.
+        If a correction file or a register_chunks result is missing.
     """
     if general_config is None or not getattr(general_config, "out", None):
         raise ValueError("general_config.out (the output folder) is required")
-    voxel_size = [float(v) * 2**layer for v in reversed(voxel_size)]
     for name, lo, hi in (("x", min_x, max_x), ("y", min_y, max_y)):
         if (lo is not None and lo < 0) or (hi is not None and hi < 0):
             raise ValueError(f"min_{name} and max_{name} must be >= 0")
@@ -1071,6 +1187,10 @@ def stitch_chunks(
         raise ValueError(
             f"projection_fraction must be in (0, 1], got {projection_fraction}"
         )
+    if dz_as_offset:
+        dz_as_shear_z = False  # the offset replaces the default shear
+    if channel_registration and reference_channel is None:
+        raise ValueError("channel_registration needs reference_channel")
     if blend_ramp not in RAMP_SHAPES:
         raise ValueError(f"blend_ramp must be one of {RAMP_SHAPES}, got {blend_ramp!r}")
 
@@ -1096,13 +1216,19 @@ def stitch_chunks(
 
     with open(yaml_path) as f:
         scan_parameters = yaml.safe_load(f)
+    if voxel_size is None:
+        voxel_size = get_output_voxel_size(scan_parameters)
+        print(f"voxel size (x, y, z) from {yaml_path}: {voxel_size} um")
+    voxel_size = [float(v) * 2**layer for v in reversed(voxel_size)]
     crops = get_crops(scan_parameters, camera_id, slice_number)
     flip = get_vertical_flip(scan_parameters, camera_id)
     shear_x = get_skew_shear(scan_parameters)
     channels = get_channel_names(scan_parameters, camera_id)
 
     registered: dict = {}
-    split_crops: dict = {}
+    split_crops = get_crops(
+        scan_parameters, camera_id, slice_number, kind="splitCrop", include_z=True
+    )
     if channel_registration:
         if registration_order not in (0, 1):
             raise ValueError("registration_order must be 0 or 1")
@@ -1143,9 +1269,6 @@ def stitch_chunks(
             f"{reference_camera_id}): geometry {ref_shape}, crop corner in its "
             f"split frame (z, y, x) = {origin}"
         )
-        split_crops = get_crops(
-            scan_parameters, camera_id, slice_number, kind="splitCrop", include_z=True
-        )
         for channel in channels:
             if channel == reference_channel and camera_id == reference_camera_id:
                 matrix, translation = np.eye(3), np.zeros(3)
@@ -1162,7 +1285,6 @@ def stitch_chunks(
                 ),
                 ref_shape,
             )
-        all_chunks = True  # the reference camera's chunk list does not apply
     for channel in channels:
         if channel not in crops:
             raise KeyError(f"No stitchingCrop for channel '{channel}'")
@@ -1181,9 +1303,15 @@ def stitch_chunks(
         coords = coords_path.format(
             channel=reference_channel if channel_registration else channel
         )
-        tile_paths = _resolve_tile_paths(input_path, camera_id, coords, all_chunks)
+        tile_paths = discover_tile_paths(input_path, camera_id)
         positions_y, positions_z, shear_z = _layout(
-            coords, tile_paths, channel, dz_as_shear_z, layer
+            coords,
+            tile_paths,
+            channel,
+            dz_as_shear_z,
+            layer,
+            dz_as_offset,
+            per_chunk_registration,
         )
         crop = split_crops[channel] if channel_registration else crops[channel]
         stitch_channel(
@@ -1207,6 +1335,15 @@ def stitch_chunks(
             x_tolerance,
             registered.get(channel),
             blend_ramp,
+            None
+            if channel_registration
+            else map_window(
+                open_tile_array(tile_paths[0], layer).shape,
+                split_crops[channel],
+                crop,
+                flip,
+                layer,
+            ),
         )
         if projections:
             highpass_voxels = tuple(
