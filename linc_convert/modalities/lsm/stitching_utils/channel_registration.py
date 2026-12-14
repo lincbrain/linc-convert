@@ -1,7 +1,5 @@
 """Registration of a channel to a reference channel, folded into the skew shear.
 
-Note: channel registration is still in development and does not work yet.
-
 The channel is split (its ``splitCrop`` y range) and flipped like its camera, and its
 brightness correction is applied in its own frame. ONE affine resample then takes it
 to the reference channel's stitching-cropped frame and shears it (skew, and z by y)::

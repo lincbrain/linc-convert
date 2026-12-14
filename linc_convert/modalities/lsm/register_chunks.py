@@ -1,4 +1,4 @@
-"""Register consecutive chunks with SIFT (translation in z and y), auto-chosen pairs.
+"""Register consecutive chunks (translation in z and y) on auto-chosen pairs.
 
 Writes, per channel, a YAML with ``weighted_average`` (``y_offset``, ``dz`` and
 ``mean_quality``) plus the per-pair results, which ``stitch_chunks`` reads. x is
@@ -12,9 +12,11 @@ For a pair, the channel's chunks are cut to the ``splitCrop`` and flipped as the
 stitch does, then to the ``stitchingCrop`` in y and trimmed in z. "Slabs" (z-y max
 projections over a few x planes, spread along x) are made, and the overlap windows
 (``overlap * overlap_factor`` rows at the end of chunk k and the start of chunk k + 1)
-are compared with SIFT keypoints + RANSAC (translation only). The matches of the fit
-slabs (every other slab) are pooled; the held-out slabs score the result with the NCC
-of difference-of-Gaussian images.
+are compared with SIFT keypoints + RANSAC (``pair_method="sift"``, default; the
+matches of the fit slabs, every other slab, are pooled) or by sliding a strip of
+chunk k + 1 over chunk k with a normalised cross-correlation (``pair_method="ncc"``,
+for tissue with few distinct features). The held-out slabs score the result with
+the NCC of difference-of-Gaussian images.
 
 Convention (full-resolution pixels, split + flipped chunk frames): a feature at
 ``(z, y)`` in chunk k + 1 is at ``(z + dz, y + y_offset)`` in chunk k.
@@ -24,7 +26,7 @@ Usage::
     linc-convert lsm register_chunks <slice dir> --yaml_path meta.yaml \
         --slice_number 36 --channels 594 --channels 660 --channels 488 \
         --channels 561 --overlap_cam1 300 --overlap_cam2 324 \
-        --x_min 7100 --x_max 42300 --out "registration/slice036_{channel}.yaml"
+        --out "registration/slice036_{channel}.yaml"
 """
 
 import os
@@ -369,7 +371,7 @@ def register_chunks_cmd(
     overlap_cam1: float,
     overlap_cam2: float,
     overlap_factor: float = 1.2,
-    chunk_numbers: Optional[list[int]] = None,
+    selected_chunks: Optional[list[int]] = None,
     n_pairs: int = 5,
     all_pairs: bool = False,
     min_tissue_fraction: float = 0.85,
@@ -421,7 +423,7 @@ def register_chunks_cmd(
         pixels.
     overlap_factor : float, default=1.2
         The windows are ``overlap * overlap_factor`` rows wide.
-    chunk_numbers : list of int, optional
+    selected_chunks : list of int, optional
         First chunk of each pair (k is registered with k + 1). If not given, the
         ``n_pairs`` pairs with the most tissue are used.
     all_pairs : bool, default=False
@@ -543,8 +545,8 @@ def register_chunks_cmd(
             os.path.dirname(out.format(channel=cam_channels[0])) or ".",
             f"slice{int(slice_number):03d}_chunk_pairs_camera{cam}.yaml",
         )
-        if chunk_numbers:
-            firsts = sorted(chunk_numbers)
+        if selected_chunks:
+            firsts = sorted(selected_chunks)
         elif all_pairs:
             firsts = sorted(k for k in chunks if k + 1 in chunks)
         else:

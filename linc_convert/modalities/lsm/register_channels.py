@@ -1,7 +1,4 @@
-"""Register each channel to a reference channel (488) in z-y with SIFT.
-
-Note: channel registration is tested on one chunk of one slice (M2); the stitch that
-applies it (``stitch_chunks --channel_registration``) is still in development.
+"""Register each channel to a reference channel in z-y with SIFT.
 
 Writes one YAML per channel in the format ``stitch_chunks --channel_registration``
 reads: ``affine``, a 4 x 4 matrix in (z, y, x) order, channel -> reference, in

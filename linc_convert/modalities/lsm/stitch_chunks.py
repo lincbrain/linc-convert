@@ -27,8 +27,8 @@ For each channel of the camera and each chunk:
    midpoint of the overlap; ``"cosine"`` blends it (times 1/scaler
    confidence).
 
-Optionally (``channel_registration``; in development, does not work yet) every
-channel is registered to a reference channel in the same resample as the skew.
+Optionally (``channel_registration``) every channel is registered to a reference
+channel in the same resample as the skew.
 
 Chunk positions come from the register_chunks YAML: chunk ``i`` starts at
 ``round(i * weighted_average.y_offset)`` (full-resolution pixels, in the
@@ -743,9 +743,9 @@ def stitch_channel(
     blend_ramp : {"step", "cosine"}, default="step"
         Shape of the blend across each overlap (see ``blending.ramp_weights``).
     registered : RegisteredChannel, optional
-        Register the channel to the reference channel (in development): chunks
-        are split, flipped, corrected with this channel's ``splitCrop`` maps and
-        resampled once by the registration combined with the skew shears.
+        Register the channel to the reference channel: chunks are split, flipped,
+        corrected with this channel's ``splitCrop`` maps and resampled once by the
+        registration combined with the skew shears.
     maps_window : tuple of slice, optional
         ``(z, y)`` part of the ``splitCrop`` maps that the cropped chunks cover
         (see ``map_window``); without ``registered``, the maps are cut to it.
@@ -1121,12 +1121,11 @@ def stitch_chunks(
         chunk up to the midpoint of the overlap, then the new one) or a raised
         cosine. Resuming with another ramp starts again.
     channel_registration : str, optional
-        In development, does not work yet. Register every channel to
-        ``reference_channel`` while stitching. Path with ``{channel}`` of YAML
-        files giving the channel -> reference registration in (z, y, x) order and
-        full-resolution voxels: ``affine`` (4 x 4), or ``matrix`` (3 x 3) and
-        ``translation`` (3). Each channel is split with its ``splitCrop``, flipped,
-        corrected with its own maps (``create_corrections``)
+        Register every channel to ``reference_channel`` while stitching. Path with
+        ``{channel}`` of YAML files giving the channel -> reference registration in
+        (z, y, x) order and full-resolution voxels: ``affine`` (4 x 4), or
+        ``matrix`` (3 x 3) and ``translation`` (3). Each channel is split with its
+        ``splitCrop``, flipped, corrected with its own maps (``create_corrections``)
         and resampled once into the reference channel's stitching crop. Chunk
         positions and output size are the reference channel's: ``coords_path`` is
         read for ``reference_channel`` and all chunks are stitched.
