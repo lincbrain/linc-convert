@@ -1,4 +1,4 @@
-"""Background and multiplier maps of one camera of one slice, from a CIDRE fit.
+"""Background and multiplier maps of one camera of one slice (CIDRE or percentiles).
 
 Writes ``{output_dir}/{channel}/{channel}_alt_zy_{noise,scaler}.tiff`` (float32,
 shape (z, y)), which ``stitch_chunks --corrections_dir`` applies as
@@ -6,29 +6,37 @@ shape (z, y)), which ``stitch_chunks --corrections_dir`` applies as
 of its z), flipped like the chunks; ``stitch_chunks`` cuts the ``stitchingCrop``
 out of them when it does not register channels.
 
-CIDRE is fitted on frames (the (z, y) planes at evenly spread x) taken from the
-reference tiles, at a coarse ``fit_layer`` to keep it fast; the smooth maps are
-then resized to ``layer``. ``noise`` is CIDRE's own dark. The smoothness penalty is
-the usual Laplacian unless ``curvature_axes`` says otherwise; the gain is capped at
-``max_scaler``.
+``method="cidre"`` (default): CIDRE is fitted on frames (the (z, y) planes at evenly
+spread x) taken from the reference tiles, at a coarse ``fit_layer`` to keep it fast;
+the smooth maps are then resized to ``layer``. ``noise`` is CIDRE's own dark. The
+smoothness penalty is applied along z only (none across y) unless ``curvature_axes``
+says otherwise; the gain is capped at ``max_scaler``.
+
+``method="percentile"``: ``noise`` is the median of each row's last
+``background_length`` x columns, median-combined over the reference tiles, minus
+``fixed_offset``. The multipliers are fitted to ``percentiles`` of the tissue
+pixels of every row of all reference tiles together, read at ``layer`` (see
+``stitching_utils.percentile_fit``), and scaled to a median of 1. The fit is
+recorded in ``{output_dir}/percentile_fit_camera{camera_id}.yaml``.
 
 ``reference_tiles`` are 1-based positions in the camera's sorted
 ``*acq-camera-NN*.ome.zarr`` list. If they are not given, they are picked from the
 tissue-rich middle of the slice (see ``stitching_utils.tile_selection``).
 
-Needs optix with the ``curvature_axes`` option::
+The CIDRE method needs optix with the ``curvature_axes`` option::
 
     pip install git+https://github.com/jimmyjam100/optix.git@cidre-curvature-axes
 """
 
 import os
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 import cyclopts
 import numpy as np
 import yaml
 
 from linc_convert.modalities.lsm.cli import lsm
+from linc_convert.modalities.lsm.stitching_utils import percentile_fit
 from linc_convert.modalities.lsm.stitching_utils.cidre_fit import (
     fit_cidre,
     frame_columns,
@@ -213,6 +221,135 @@ def collect_frames(
     return np.stack(frames), noise.astype(np.float32)
 
 
+def _percentile_corrections(
+    tile_paths: Sequence[str],
+    reference_tiles: Sequence[int],
+    crops: Dict[str, Crop],
+    channels: List[str],
+    vertical_flip: bool,
+    layer: int,
+    background_length: int,
+    zy_threshold_multiplier: float,
+    settings: "percentile_fit.PercentileSettings",
+    report_path: str,
+    offset: float = 0.0,
+) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
+    """Fit the multipliers to percentiles (see the module docstring).
+
+    Parameters
+    ----------
+    tile_paths : sequence of str
+        The camera's chunk folders in acquisition order.
+    reference_tiles : sequence of int
+        1-based reference tile numbers.
+    crops : dict of str to tuple
+        ``splitCrop`` of every channel of the camera.
+    channels : list of str
+        Channels to process.
+    vertical_flip : bool
+        Whether the camera's volumes are flipped along z.
+    layer : int
+        Pyramid level of the raw chunks.
+    background_length : int
+        Trailing x columns (at this level) used for the row background.
+    zy_threshold_multiplier : float
+        Signal threshold multiplier.
+    settings : PercentileSettings
+        Percentile fit settings.
+    report_path : str
+        YAML file that records the fit.
+    offset : float, default=0.0
+        Background offset (``fixed_offset``).
+
+    Returns
+    -------
+    dict of str to tuple
+        Per channel ``(noise_map, scaler_map)``; the noise map already has the
+        offset taken out (``background - offset``).
+    """
+    stats: Dict[str, List[percentile_fit.TileStats]] = {ch: [] for ch in channels}
+    for ref_index in reference_tiles:
+        path = tile_paths[ref_index - 1]
+        print(
+            f"[percentile fit] tile {ref_index}: {os.path.basename(path)}", flush=True
+        )
+        tile = open_tile_array(path, layer, chunks=(128, 128, 128))
+        for ch in channels:
+            vol = crop_and_flip(tile, crops[ch], vertical_flip, layer)
+            tile_stats = percentile_fit.sample_tile(
+                vol, background_length, zy_threshold_multiplier, settings
+            )
+            stats[ch].append(tile_stats)
+            used = (
+                f"; {tile_stats.columns_kept} of {tile_stats.columns_total} "
+                "sampled columns used for every row"
+                if tile_stats.columns_total
+                else ""
+            )
+            print(
+                f"  channel {ch}: tissue in {tile_stats.tissue_fraction:.0%} of "
+                f"the columns{used}",
+                flush=True,
+            )
+            if (
+                tile_stats.columns_total
+                and tile_stats.columns_kept < 0.1 * tile_stats.columns_total
+            ):
+                print(
+                    f"  WARNING: only {tile_stats.columns_kept} of "
+                    f"{tile_stats.columns_total} columns pass the column mask; "
+                    "raise column_mask_fraction if the maps come out empty",
+                    flush=True,
+                )
+
+    maps: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+    report: Dict[str, Any] = {}
+    for ch in channels:
+        fit = percentile_fit.fit_multipliers(stats[ch], settings, offset)
+        noise = np.median(np.stack([t.noise_map for t in stats[ch]]), axis=0)
+        maps[ch] = (noise - offset, percentile_fit.multiplier_to_scaler(fit.multiplier))
+        if fit.excluded_levels:
+            residuals = ", ".join(
+                f"{lev:g}:{r:.3f}" for lev, r in zip(fit.levels, fit.level_residuals)
+            )
+            print(
+                f"channel {ch}: percentile levels {fit.excluded_levels} left out "
+                f"(residuals {residuals})",
+                flush=True,
+            )
+        report[ch] = {
+            "percentile_levels": [float(v) for v in fit.levels],
+            "excluded_levels": [float(v) for v in fit.excluded_levels],
+            "level_residuals": [
+                None if not np.isfinite(v) else float(v) for v in fit.level_residuals
+            ],
+            "rows_used_per_tile": {
+                int(t): round(u / max(fit.rows_total, 1), 3)
+                for t, u in zip(reference_tiles, fit.rows_used)
+            },
+        }
+    os.makedirs(os.path.dirname(report_path) or ".", exist_ok=True)
+    write_yaml(
+        report_path,
+        {
+            "convention": "noise TIFF = background - offset; corrected = "
+            "(value - noise TIFF).clip(0) * scaler; a positive offset "
+            "subtracts less",
+            "reference_tiles": [int(t) for t in reference_tiles],
+            "layer": layer,
+            "zy_threshold_multiplier": zy_threshold_multiplier,
+            "fixed_offset": float(offset),
+            "settings": {
+                "percentiles": [float(v) for v in settings.levels()],
+                "column_mask_fraction": settings.column_mask_fraction,
+                "max_columns": settings.max_columns,
+            },
+            "channels": report,
+        },
+    )
+    return maps
+
+
 @create_corrections.default
 def create_corrections_cmd(
     input_path: str,
@@ -221,6 +358,7 @@ def create_corrections_cmd(
     slice_number: int,
     *,
     output_dir: str,
+    method: Literal["cidre", "percentile"] = "cidre",
     reference_tiles: Optional[List[int]] = None,
     auto_reference_tiles: bool = True,
     n_reference_tiles: int = 8,
@@ -236,10 +374,13 @@ def create_corrections_cmd(
     max_iterations: Optional[int] = None,
     curvature_axes: Optional[List[int]] = None,
     max_scaler: float = DEFAULT_MAX_SCALER,
+    percentiles: Optional[List[float]] = None,
+    fixed_offset: float = 0.0,
+    column_mask_fraction: float = 0.2,
     only_channel: Optional[str] = None,
     force: bool = False,
 ) -> None:
-    """Fit CIDRE per channel and write the noise / scaler maps.
+    """Fit the noise / scaler maps of every channel (CIDRE or percentiles).
 
     Parameters
     ----------
@@ -253,8 +394,13 @@ def create_corrections_cmd(
         Physical slice number (selects the crop definitions).
     output_dir : str
         Folder the maps are written to (``{output_dir}/{channel}/``).
+    method : {"cidre", "percentile"}, default="cidre"
+        How the maps are made (see the module docstring). ``fit_layer``,
+        ``frames_per_tile``, ``min_frame_signal``, ``max_iterations``,
+        ``curvature_axes`` and ``max_scaler`` are CIDRE settings; ``percentiles``,
+        ``fixed_offset`` and ``column_mask_fraction`` are percentile settings.
     reference_tiles : list of int, optional
-        1-based chunk numbers CIDRE is fitted on.
+        1-based chunk numbers the maps are fitted on.
     auto_reference_tiles : bool, default=True
         Pick the tiles with the most tissue (see ``_auto_reference_tiles``) when
         ``reference_tiles`` is not given.
@@ -279,13 +425,24 @@ def create_corrections_cmd(
     max_iterations : int, optional
         CIDRE iteration limit (the optix default if not given).
     curvature_axes : list of int, optional
-        Axes of the (z, y) frames in the smoothness penalty. Default ``[0, 1]``
-        (the usual Laplacian); ``[0]`` is z only (no penalty across y).
+        Axes of the (z, y) frames in the smoothness penalty. Default ``[0]`` (z
+        only: no penalty across y, as M2 uses); ``[0, 1]`` is the usual Laplacian.
     max_scaler : float, default=3.0
         Cap of the scaler (gain) map, applied after the maps are resized. The
         scaler is about 1 on average; the cap stops the empty edges, where CIDRE's
         gain can reach 10 or more, from amplifying noise. A large value turns it
         off.
+    percentiles : list of float, optional
+        Two or more increasing percentiles (0-100) of a row's tissue pixels the
+        multipliers are fitted to, for example ``40 50 60 70``. Default: 30 70.
+    fixed_offset : float, default=0.0
+        Background offset, not estimated: the noise TIFF holds ``noise -
+        fixed_offset``, so a positive value subtracts less background (brighter).
+        The multipliers are fitted at this offset.
+    column_mask_fraction : float, default=0.2
+        Every row of a tile is measured on the same x columns: a column is left out
+        for all rows if more than this share of the rows are below the tissue
+        threshold there.
     only_channel : str, optional
         Only this channel of the camera.
     force : bool, default=False
@@ -294,13 +451,24 @@ def create_corrections_cmd(
     Raises
     ------
     ValueError
-        If ``camera_id`` is unknown, ``max_scaler`` is not positive, or no tiles are
-        given or found.
+        If ``camera_id`` is unknown, ``max_scaler`` is not positive, a percentile
+        setting is given with ``method="cidre"``, or no tiles are given or found.
     """
     if camera_id not in (1, 2):
         raise ValueError(f"camera_id must be 1 or 2, got {camera_id}")
+    if method not in ("cidre", "percentile"):
+        raise ValueError(f"method must be 'cidre' or 'percentile', got {method!r}")
     if max_scaler <= 0:
         raise ValueError(f"max_scaler must be > 0, got {max_scaler}")
+    if method == "cidre" and (percentiles or fixed_offset != 0.0):
+        raise ValueError("percentiles and fixed_offset need method='percentile'")
+    settings = None
+    if method == "percentile":
+        settings = percentile_fit.PercentileSettings(
+            column_mask_fraction=column_mask_fraction,
+            **({"percentiles": tuple(percentiles)} if percentiles else {}),
+        )
+        settings.levels()  # validates the percentiles
     if not reference_tiles and not auto_reference_tiles:
         raise ValueError("give reference_tiles or set auto_reference_tiles")
     with open(yaml_path) as f:
@@ -310,6 +478,15 @@ def create_corrections_cmd(
         if only_channel not in channels:
             raise ValueError(f"only_channel {only_channel!r} is not in {channels}")
         channels = [only_channel]
+    todo = []
+    for ch in channels:
+        out = correction_paths(output_dir, ch)
+        if not force and all(os.path.exists(p) for p in out.values()):
+            print(f"channel {ch}: maps exist, skipping (force=True to recompute)")
+        else:
+            todo.append(ch)
+    if not todo:
+        return
     all_paths = discover_tile_paths(input_path, camera_id)
     crops = get_crops(params, camera_id, slice_number, kind="splitCrop", include_z=True)
     flip = get_vertical_flip(params, camera_id)
@@ -318,7 +495,7 @@ def create_corrections_cmd(
         tiles = _auto_reference_tiles(
             all_paths,
             crops,
-            channels,
+            todo,
             flip,
             background_length,
             zy_threshold_multiplier,
@@ -336,14 +513,32 @@ def create_corrections_cmd(
     bad = [t for t in tiles if not 1 <= t <= len(all_paths)]
     if bad:
         raise ValueError(f"tiles {bad} out of range (1..{len(all_paths)})")
+    if settings is not None:
+        bg_len, _ = _level_settings(background_length, layer)
+        maps = _percentile_corrections(
+            all_paths,
+            tiles,
+            crops,
+            todo,
+            flip,
+            layer,
+            bg_len,
+            zy_threshold_multiplier,
+            settings,
+            os.path.join(output_dir, f"percentile_fit_camera{camera_id}.yaml"),
+            fixed_offset,
+        )
+        for ch in todo:
+            out = correction_paths(output_dir, ch)
+            write_tiff(out["noise"], maps[ch][0])
+            write_tiff(out["scaler"], maps[ch][1])
+            print(f"channel {ch}: wrote {out['noise']}\n  wrote {out['scaler']}")
+        return
     paths = [all_paths[t - 1] for t in tiles]
     fit_layer = available_layer(paths[0], max(fit_layer, layer))
-    axes = (0, 1) if curvature_axes is None else tuple(curvature_axes)
-    for ch in channels:
+    axes = (0,) if curvature_axes is None else tuple(curvature_axes)
+    for ch in todo:
         out = correction_paths(output_dir, ch)
-        if not force and all(os.path.exists(p) for p in out.values()):
-            print(f"channel {ch}: maps exist, skipping (force=True to recompute)")
-            continue
         print(f"channel {ch}: CIDRE on tiles {tiles} at level {fit_layer}", flush=True)
         frames, noise = collect_frames(
             paths,

@@ -119,7 +119,7 @@ def fit_cidre(
     frames: np.ndarray,
     dark: Optional[np.ndarray] = None,
     max_iterations: Optional[int] = None,
-    curvature_axes: Sequence[int] = (0, 1),
+    curvature_axes: Sequence[int] = (0,),
     max_bad_fraction: float = 0.01,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Fit CIDRE to frames (n, z, y) and return the ``(noise, scaler)`` maps (z, y).
@@ -133,7 +133,7 @@ def fit_cidre(
         (zeros if not given).
     max_iterations : int, optional
         Iteration limit (the optix default if None).
-    curvature_axes : sequence of int, default=(0, 1)
+    curvature_axes : sequence of int, default=(0,)
         Axes of the (z, y) frames whose second derivative the smoothness penalty
         uses. ``(0,)`` (z only) means no penalty across y, so the flat field may
         vary freely along y; ``(0, 1)`` is the usual Laplacian.
