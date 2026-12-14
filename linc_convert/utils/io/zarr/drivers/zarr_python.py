@@ -87,7 +87,7 @@ class ZarrPythonArray(ZarrArray):
     def __getattr__(self, name: str) -> Any:  # noqa: ANN401
         """Delegate any unknown attributes to the underlying array."""
         if name == "_array":
-            return self._array
+            raise AttributeError(name)
         if hasattr(self._array, name):
             return getattr(self._array, name)
         raise AttributeError(
@@ -181,6 +181,8 @@ class ZarrPythonGroup(ZarrGroup):
 
     def __getattr__(self, name: str) -> Any:  # noqa: ANN401
         """Delegate attribute access to the underlying Zarr group."""
+        if name == "_zgroup":
+            raise AttributeError(name)
         return getattr(self._zgroup, name)
 
     def create_group(self, name: str, overwrite: bool = False) -> "ZarrPythonGroup":
